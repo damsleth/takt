@@ -132,7 +132,7 @@ Each jobs file gets one more job, `takt-update`, unless `[settings] update = fal
 `takt update` fetches `takt.py` from GitHub at `settings.update_ref` (default: newest stable release tag). If the file is the same, it does nothing. If it differs, takt runs the new file with `--version` and with `render` on this device's jobs file. Only if both succeed does it replace `takt.py`, in one step. A run that starts during the update reads the old file or the new file, never a part of one.
 
 - A `takt.py` in a git checkout is left to git, and the job records `ok`.
-- A copy that `push` put on a host from a branch is replaced by the newest stable release at the next update. To test a branch on a host, set `update_ref` to that branch, or `update = false`, in that host's jobs file.
+- With the default `update_ref`, a copy that `push` put on a host stays until a release with a higher version exists. A release at or below the version of the copy is not installed. To follow a branch on a host, set `update_ref` to that branch. To stop updates, set `update = false` in that host's jobs file.
 - A job with the same id, `takt-update`, in your jobs file replaces the built-in one.
 - `update` replaces only `takt.py`. The scheduler files stay. If a new version writes them in a different form, run `install` again.
 
