@@ -22,9 +22,9 @@ stderr = "~/.local/state/takt/backup.err"
 | `status` | Where job statuses show: `master` (default), `all`, `client` or `none`. See [Status across devices](cli.md#status-across-devices). Set it on the controller. |
 | `master` | The device that shows all statuses in `master` mode. Default: the controller. |
 | `name` | The name of this device in the takt-net. Default: its short host name. |
-| `notify_token` | The path of a file that holds a bearer token for `notify`, for example a token for your own ntfy server. takt reads the file at each send and sends `Authorization: Bearer <token>`. Make the file readable only by you. |
+| `notify_token` | The path of a file that holds a bearer token for `notify`, for example a token for your own ntfy server. takt reads the file at each send and sends `Authorization: Bearer <token>`. Authenticated sends refuse redirects. Make the file readable only by you. |
 | `update` | `true` (default), `false`, or a cron schedule. See [Updates](#updates). |
-| `update_ref` | The branch or tag that `takt update` installs. Default: `main`. |
+| `update_ref` | The branch or tag that `takt update` installs. Default: newest stable release tag. |
 | `path` | The `PATH` that launchd and systemd give to the job. Write it out in full. A copy of your shell `PATH` can hold temporary directories. |
 
 ## Job keys
@@ -129,10 +129,10 @@ takt sends each notice as a POST. The body is the text, and the `Title` header i
 
 Each jobs file gets one more job, `takt-update`, unless `[settings] update = false`. It runs `takt update` every hour at minute 7 (`update = "<cron>"` sets another schedule). `install` registers it with the other jobs, and `status` shows it.
 
-`takt update` fetches `takt.py` from GitHub at `settings.update_ref` (default `main`). If the file is the same, it does nothing. If it differs, takt runs the new file with `--version` and with `render` on this device's jobs file. Only if both succeed does it replace `takt.py`, in one step. A run that starts during the update reads the old file or the new file, never a part of one.
+`takt update` fetches `takt.py` from GitHub at `settings.update_ref` (default: newest stable release tag). If the file is the same, it does nothing. If it differs, takt runs the new file with `--version` and with `render` on this device's jobs file. Only if both succeed does it replace `takt.py`, in one step. A run that starts during the update reads the old file or the new file, never a part of one.
 
 - A `takt.py` in a git checkout is left to git, and the job records `ok`.
-- A copy that `push` put on a host from a branch is replaced by `main` at the next update. To test a branch on a host, set `update_ref` to that branch, or `update = false`, in that host's jobs file.
+- A copy that `push` put on a host from a branch is replaced by the newest stable release at the next update. To test a branch on a host, set `update_ref` to that branch, or `update = false`, in that host's jobs file.
 - A job with the same id, `takt-update`, in your jobs file replaces the built-in one.
 - `update` replaces only `takt.py`. The scheduler files stay. If a new version writes them in a different form, run `install` again.
 
@@ -237,3 +237,5 @@ The `needs` and `wants` checks of the ingest run after the refresh, so the refre
 | `never` | No record exists. |
 
 The record (`~/.local/state/takt/<id>.json`) also holds the slot, the trigger, the wait for locks, the duration and the result of each step and preflight check.
+
+The default updater selects the newest `vX.Y.Z` tag. It skips versions at or below the running version. To select a branch or tag, set `update_ref` or use `--ref`.

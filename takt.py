@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 import csv
 import hashlib
+import hmac
 import ipaddress
 import json
 import math
@@ -56,7 +57,7 @@ except ImportError:  # Windows: msvcrt byte-range lock, same "dies with the proc
     fcntl = None
     import msvcrt
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 HERE = Path(__file__).resolve().parent
 CONFIG = Path(os.environ.get("TAKT_CONFIG") or Path.home() / ".config/takt")
 PREFIX = "dev.takt"
@@ -297,7 +298,7 @@ UPDATE_URL = "https://raw.githubusercontent.com/damsleth/takt/{ref}/takt.py"
 
 def update_job(cfg, spec_path):
     """The job that every jobs file gets unless `[settings] update = false`: `takt update`, which
-    installs the takt.py on GitHub (settings.update_ref, default main) when it differs."""
+    installs the takt.py on GitHub (settings.update_ref, default newest release) when it differs."""
     sched = cfg.get("update", True)
     sched = UPDATE_SCHEDULE if sched is True else sched
     if not isinstance(sched, str):
@@ -833,6 +834,11 @@ def watch(step, st, value, now, send):
     return text
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 def deliver(url, title, text, token=None):
     """POST one notice. ntfy://topic is https://ntfy.sh/topic. token: the path of a file that holds
     a bearer token (settings.notify_token); it is read at each send. -> None, or why it failed."""
@@ -843,7 +849,8 @@ def deliver(url, title, text, token=None):
         if token:
             headers["Authorization"] = "Bearer " + Path(os.path.expanduser(token)).read_text(encoding="utf-8").strip()
         req = urllib.request.Request(url, data=text.encode("utf-8"), method="POST", headers=headers)
-        urllib.request.urlopen(req, timeout=15).read()
+        (urllib.request.build_opener(NoRedirect()).open(req, timeout=15) if token else
+         urllib.request.urlopen(req, timeout=15)).read()
         return None
     except (OSError, ValueError) as e:
         return str(e)[:200]
@@ -1979,7 +1986,7 @@ def update_verify(path, spec_path):
     return None
 
 
-def update(spec_path, ref="main", force=False, fetch=fetch_url, script=None, say=print):
+def update(spec_path, ref=None, force=False, fetch=fetch_url, script=None, say=print):
     """Replace this takt.py with the one on GitHub at `ref`, once the new file has shown that it
     starts and can load this host's jobs file. A copy in a git checkout is left to git. -> exit code."""
     script = Path(script or __file__).resolve()
@@ -1988,8 +1995,26 @@ def update(spec_path, ref="main", force=False, fetch=fetch_url, script=None, say
         say(f"skipped: {script} is in a git checkout; update it with git pull")
         return 0
     try:
+        if ref is None:
+            versions = []
+            page = 1
+            while True:
+                tags = json.loads(fetch(f"https://api.github.com/repos/damsleth/takt/tags?per_page=100&page={page}"))
+                for item in tags:
+                    name = item["name"]
+                    if re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", name):
+                        versions.append((tuple(map(int, name[1:].split("."))), name))
+                if len(tags) < 100:
+                    break
+                page += 1
+            if not versions:
+                raise ValueError("no stable release tags found")
+            version, ref = max(versions)
+            if version <= tuple(map(int, __version__.split("."))):
+                say(f"up to date ({__version__}; newest release {ref})")
+                return 0
         new = fetch(UPDATE_URL.format(ref=ref))
-    except (OSError, ValueError) as e:
+    except (OSError, ValueError, KeyError, TypeError) as e:
         say(f"update failed: cannot fetch {ref}: {e}")
         return 1
     old = script.read_bytes()
@@ -2070,7 +2095,7 @@ def net_settings():
         net = {"status": cfg.get("status", "master"), "master": cfg.get("master", me), "self": me,
                "hosts": {h: {"python": host_settings(h).get("python", "python3")} for h in hosts()[1:]},
                "python": cfg.get("python") or (sys.executable if os.name == "nt" else shutil.which("python3") or sys.executable),
-               **{k: cfg[k] for k in ("web", "web_port", "web_writes", "web_bind") if k in cfg}}
+               **{k: cfg[k] for k in ("web", "web_port", "web_writes", "web_bind", "web_token") if k in cfg}}
     net.setdefault("self", self_name())
     net.setdefault("status", "master")
     net.setdefault("master", net["self"])
@@ -2108,6 +2133,8 @@ def net_toml(host, net):
     out = [f"# written by `takt --host {host} push` from {net['self']}; edit the controller's jobs.toml instead",
            f"status = {toml_val(net['status'])}", f"master = {toml_val(net['master'])}", f"self = {toml_val(host)}",
            f"web = {toml_val(net['web'])}", f"web_port = {net['web_port']}", f"web_writes = {toml_val(net['web_writes'])}", ""]
+    if net.get("web_token"):
+        out += [f"web_token = {toml_val(net['web_token'])}", ""]
     if net["web_bind"]:
         out += ["[web_bind]"] + [f"{toml_val(k)} = {toml_val(v)}" for k, v in sorted(net["web_bind"].items())] + [""]
     for name, c in sorted(members.items()):
@@ -2278,7 +2305,10 @@ def web_settings(cfg, me):
                 raise ValueError
         except ValueError:
             raise ValueError(f"settings.web_bind.{k} {v!r}: use an IPv4 address") from None
-    return {"web": [me if n == "local" else n for n in names], "web_port": port,
+    token = os.environ.get("TAKT_WEB_TOKEN", cfg.get("web_token", ""))
+    if not isinstance(token, str) or any(c.isspace() or ord(c) < 33 or ord(c) > 126 for c in token):
+        raise ValueError("settings.web_token: use a token without whitespace")
+    return {"web_token": token, "web": [me if n == "local" else n for n in names], "web_port": port,
             "web_writes": bool(cfg.get("web_writes", False)), "web_bind": dict(binds)}
 
 
@@ -2309,8 +2339,8 @@ def tailscale_ip(run=subprocess.run, which=shutil.which, isfile=os.path.isfile, 
 
 
 def tailscale_whois(ip, run=subprocess.run, which=shutil.which, isfile=os.path.isfile):
-    """The tailnet machine behind `ip`: the first label of Node.Name, lowercase (kmbp from
-    kmbp.example.ts.net.), or None when Tailscale does not know the address."""
+    """The tailnet machine behind `ip`: the first label of Node.Name, lowercase (beta from
+    beta.example.ts.net.), or None when Tailscale does not know the address."""
     for c in [which("tailscale"), *TAILSCALE_BINS]:
         if not c or not isfile(c):
             continue
@@ -2532,7 +2562,16 @@ def web_handler(app):
         def json(self, code, obj):
             self.send(code, json.dumps(obj), "application/json")
 
+        def authorized(self):
+            token = app.net.get("web_token", "")
+            if token and not hmac.compare_digest(self.headers.get("Authorization", "").encode(), ("Bearer " + token).encode()):
+                self.send(401, "dashboard requires Authorization: Bearer <web_token>")
+                return False
+            return True
+
         def do_GET(self):
+            if not self.authorized():
+                return
             if not host_ok(self.headers.get("Host")):
                 return self.send(403, "bad Host header")
             u = urlsplit(self.path)
@@ -2548,6 +2587,11 @@ def web_handler(app):
             self.send(404, "not found")
 
         def do_POST(self):
+            if not self.authorized():
+                return
+            if (urlsplit(self.path).path == "/api/act" and not app.net.get("web_token")
+                    and not ipaddress.ip_address(self.server.server_address[0]).is_loopback):
+                return self.send(403, "writes on a non-loopback listener require settings.web_token")
             if not host_ok(self.headers.get("Host")):
                 return self.send(403, "bad Host header")
             # CSRF: a custom header cannot be sent cross-origin without a preflight, which this
@@ -2598,7 +2642,9 @@ def send_reports(net, rows, post=None, finder=tailscale_ip, budget=REPORT_BUDGET
     or holds its wrapper. -> {web host: "ok" or the error}."""
     def post_(url, body, timeout):
         req = urllib.request.Request(url, data=body, headers={"X-Takt": "1", "Content-Type": "application/json"})
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        if net.get("web_token"):
+            req.add_header("Authorization", "Bearer " + net["web_token"])
+        with urllib.request.build_opener(NoRedirect()).open(req, timeout=timeout) as r:
             return r.status
     post = post or post_
     body = json.dumps({"host": net["self"], "rows": rows}).encode()
@@ -2875,9 +2921,9 @@ def build_parser():
     sub.add_parser("push", help="with --host H: copy takt.py and jobs.H.toml to H").add_argument(
         "--allow-writes", action="store_true")
     common(sub.add_parser("init", help="write a starter jobs.toml (never overwrites)"))
-    up = common(sub.add_parser("update", help="install the takt.py on GitHub (settings.update_ref, default main)"))
+    up = common(sub.add_parser("update", help="install the takt.py on GitHub (settings.update_ref, default newest release)"))
     up.add_argument("-A", "--all-hosts", action="store_true", help="also every host with a jobs.<host>.toml")
-    up.add_argument("--ref", help="branch or tag (default: settings.update_ref, else main)")
+    up.add_argument("--ref", help="branch or tag (default: settings.update_ref, else newest release)")
     up.add_argument("--force", action="store_true", help="also replace a takt.py in a git checkout")
     w = common(sub.add_parser("web", help="serve the dashboard to the tailnet (Tailscale address only)"))
     w.add_argument("--port", type=int, help=f"default settings.web_port, else {WEB_PORT}")
@@ -2910,7 +2956,7 @@ def main(argv=None):
         return init_spec(Path(a.spec))
     if a.cmd == "update":
         cfg = read_toml(a.spec).get("settings", {}) if Path(a.spec).exists() else {}
-        code = update(a.spec, a.ref or cfg.get("update_ref", "main"), a.force)
+        code = update(a.spec, a.ref or cfg.get("update_ref"), a.force)
         for h in (hosts()[1:] if a.all_hosts else []):
             print(f"{h}:", flush=True)
             code = on_host(h, ["update"] + (["--ref", a.ref] if a.ref else [])) or code
@@ -3223,7 +3269,7 @@ SCHTASKS_GOLDEN = '<Task xmlns="http://schemas.microsoft.com/windows/2004/02/mit
 
 PY = sys.executable
 # One marker file per job name: Windows emulates append as seek-then-write, so two processes
-# appending to one file at once clobber each other's lines (found running --check on kwin).
+# appending to one file at once clobber each other's lines (found running --check on gamma).
 MARK = ("import sys,time;p,n,d=sys.argv[1:4];p=f'{p}.{n}';open(p,'a').write(f'{n} start {time.time()}\\n');"
         "time.sleep(float(d));open(p,'a').write(f'{n} end {time.time()}\\n')")
 
@@ -3497,7 +3543,7 @@ def check_admin(ok, tmp):
     ok(ui_sort(None) == ("host", False) and ui_sort(" sort bogus ▲ ") == ("host", False), "ui: no or bad label sorts on host")
     ok([ui_sort(ui_label("next", True), k) for k in ("l", "h", "r")] == [("host", True), ("last", True), ("next", False)],
        "ui: l and h wrap around the columns, r turns the direction")
-    rows += [{"host": "edge", "id": "c", "sched": "on", "status": "ok", "last": None, "next": "2026-10-02T14:01", "detail": ""}]
+    rows += [{"host": "alpha", "id": "c", "sched": "on", "status": "ok", "last": None, "next": "2026-10-02T14:01", "detail": ""}]
     for desc in (False, True):
         t = ui_lines({"at": "10-02 14:03:10", "rows": rows}, "next", desc)
         ok([x.split()[1] for x in t[1:]] == (["c", "a", "b"] if not desc else ["a", "c", "b"])
@@ -3548,9 +3594,9 @@ def check_admin(ok, tmp):
        and calls == [["schtasks", "/Create", "/TN", "\\takt\\a", "/XML", str(xd / "takt-a.xml"), "/F"]],
        "install schtasks: UTF-16 XML, pythonw (no console), registered under \\takt\\")
     # ssh transport: one plain-word command line, valid in sh and pwsh alike
-    ok(remote_argv("kwin", ["status", "--json"], {"python": "C:\\Py\\python.exe"})
-       == ["ssh", "kwin", "C:\\Py\\python.exe .local/share/takt/takt.py status --json"], "remote: plain-word command line")
-    ok(remote_argv("edge", ["show", "x"], {})[-1].startswith("python3 "), "remote: python3 by default")
+    ok(remote_argv("gamma", ["status", "--json"], {"python": "C:\\Py\\python.exe"})
+       == ["ssh", "gamma", "C:\\Py\\python.exe .local/share/takt/takt.py status --json"], "remote: plain-word command line")
+    ok(remote_argv("alpha", ["show", "x"], {})[-1].startswith("python3 "), "remote: python3 by default")
     try:
         remote_argv("h", ["show", "x; rm -rf ~"], {})
         ok(False, "remote: refuses a token with shell syntax")
@@ -4228,15 +4274,15 @@ def check_status_scope(ok, tmp):
     """settings.status: master (default), all, client, none."""
     import contextlib
     import io
-    master, other = {"status": "master", "master": "kmbp", "self": "kmbp"}, {"status": "master", "master": "kmbp", "self": "edge"}
+    master, other = {"status": "master", "master": "beta", "self": "beta"}, {"status": "master", "master": "beta", "self": "alpha"}
     table = {
-        ("master", "kmbp", True): "net", ("master", "kmbp", False): "local", ("master", "edge", True): "off",
-        ("all", "edge", True): "net", ("all", "edge", False): "local",
-        ("client", "kmbp", True): "local", ("client", "edge", True): "local",
-        ("none", "kmbp", True): "off", ("none", "edge", False): "off"}
-    got = {(m, me, a): status_scope({"status": m, "master": "kmbp", "self": me}, a)[0] for (m, me, a) in table}
+        ("master", "beta", True): "net", ("master", "beta", False): "local", ("master", "alpha", True): "off",
+        ("all", "alpha", True): "net", ("all", "alpha", False): "local",
+        ("client", "beta", True): "local", ("client", "alpha", True): "local",
+        ("none", "beta", True): "off", ("none", "alpha", False): "off"}
+    got = {(m, me, a): status_scope({"status": m, "master": "beta", "self": me}, a)[0] for (m, me, a) in table}
     ok(got == table, f"status: the scope table for master/all/client/none ({ {k: v for k, v in got.items() if table[k] != v} })")
-    ok(status_scope(other, True, here=True)[0] == "local" and "kmbp" in status_scope(other, True)[1],
+    ok(status_scope(other, True, here=True)[0] == "local" and "beta" in status_scope(other, True)[1],
        "status: a non-master points to the master, and --here shows this device anyway")
     ok(status_scope(master, False) == ("local", None), "status: the master's plain status is its own jobs")
     ok(build_parser().parse_args(STATUS_PULL).here, "status: a peer is pulled with --here, so its mode cannot hide it")
@@ -4249,22 +4295,22 @@ def check_status_scope(ok, tmp):
         g["CONFIG"] = cdir
         ok(net_settings()["status"] == "master" and net_settings()["master"] == net_settings()["self"],
            "net: with no settings a device is its own master")
-        (cdir / "jobs.toml").write_text('[settings]\nstatus = "all"\nname = "kmbp"\npython = "/opt/homebrew/bin/python3"\n')
-        (cdir / "jobs.edge.toml").write_text('[settings]\npython = "/usr/bin/python3"\n')
-        (cdir / "jobs.kwin.toml").write_text("[settings]\npython = 'C:\\Py\\python.exe'\n")
+        (cdir / "jobs.toml").write_text('[settings]\nstatus = "all"\nname = "beta"\npython = "/opt/homebrew/bin/python3"\n')
+        (cdir / "jobs.alpha.toml").write_text('[settings]\npython = "/usr/bin/python3"\n')
+        (cdir / "jobs.gamma.toml").write_text("[settings]\npython = 'C:\\Py\\python.exe'\n")
         net = net_settings()
-        ok(net["status"] == "all" and net["self"] == "kmbp" and set(net["hosts"]) == {"edge", "kwin"},
+        ok(net["status"] == "all" and net["self"] == "beta" and set(net["hosts"]) == {"alpha", "gamma"},
            "net: the controller reads status, its name and the hosts from its config")
-        text = net_toml("edge", net)
+        text = net_toml("alpha", net)
         hdir = tmp / "net-host"
         hdir.mkdir()
         (hdir / "net.toml").write_text(text)
         g["CONFIG"] = hdir
         hn = net_settings()
-        ok(hn["self"] == "edge" and hn["status"] == "all" and hn["master"] == "kmbp" and set(hn["hosts"]) == {"kmbp", "kwin"}
-           and hn["hosts"]["kmbp"]["script"].endswith("takt.py") and hn["hosts"]["kwin"]["python"] == "C:\\Py\\python.exe",
+        ok(hn["self"] == "alpha" and hn["status"] == "all" and hn["master"] == "beta" and set(hn["hosts"]) == {"beta", "gamma"}
+           and hn["hosts"]["beta"]["script"].endswith("takt.py") and hn["hosts"]["gamma"]["python"] == "C:\\Py\\python.exe",
            "net: push gives a host the mode, the master and the other members (controller with its script path)")
-        ok(remote_argv("kmbp", STATUS_PULL, hn["hosts"]["kmbp"])[-1].split()[1] == hn["hosts"]["kmbp"]["script"],
+        ok(remote_argv("beta", STATUS_PULL, hn["hosts"]["beta"])[-1].split()[1] == hn["hosts"]["beta"]["script"],
            "net: a host reaches the controller's takt.py by its own path")
         (cdir / "jobs.toml").write_text('[settings]\nstatus = "none"\n')
         g["CONFIG"] = cdir
@@ -4391,38 +4437,38 @@ def check_web(ok, tmp):
         cdir = tmp / "web-controller"
         cdir.mkdir()
         g["CONFIG"] = cdir
-        (cdir / "jobs.toml").write_text('[settings]\nname = "kmbp"\nweb = ["edge", "local"]\nweb_port = 9100\n'
-                                        'web_writes = true\n\n[settings.web_bind]\nedge = "100.64.0.1"\n')
-        (cdir / "jobs.edge.toml").write_text("[settings]\n")
+        (cdir / "jobs.toml").write_text('[settings]\nname = "beta"\nweb = ["alpha", "local"]\nweb_port = 9100\n'
+                                        'web_writes = true\nweb_token = "fake-token"\n\n[settings.web_bind]\nalpha = "100.64.0.1"\n')
+        (cdir / "jobs.alpha.toml").write_text("[settings]\n")
         net = net_settings()
-        ok(net["web"] == ["edge", "kmbp"] and net["web_port"] == 9100 and net["web_writes"] and net["web_bind"] == {"edge": "100.64.0.1"},
+        ok(net["web"] == ["alpha", "beta"] and net["web_port"] == 9100 and net["web_writes"] and net["web_bind"] == {"alpha": "100.64.0.1"} and net["web_token"] == "fake-token",
            "web: the controller reads web, web_port, web_writes and web_bind; local means this device")
-        (cdir / "jobs.toml").write_text('[settings]\nname = "kmbp"\n')
+        (cdir / "jobs.toml").write_text('[settings]\nname = "beta"\n')
         ok(net_settings()["web"] == [] and net_settings()["web_port"] == WEB_PORT and not net_settings()["web_writes"],
            "web: with no settings there is no web host, the default port, and writes are off")
-        for bad in ('web = "edge"', "web_port = 99999", 'web_bind = {edge = "not-an-ip"}', "web = [\"a b\"]"):
+        for bad in ('web = "alpha"', "web_port = 99999", 'web_bind = {alpha = "not-an-ip"}', "web = [\"a b\"]"):
             (cdir / "jobs.toml").write_text(f"[settings]\n{bad}\n")
             try:
                 net_settings()
                 ok(False, f"web: bad setting is an error: {bad}")
             except ValueError:
                 ok(True, "")
-        (cdir / "jobs.toml").write_text('[settings]\nname = "kmbp"\nweb = ["edge"]\nweb_port = 9100\nweb_writes = true\n'
-                                        '[settings.web_bind]\nedge = "100.64.0.1"\n')
+        (cdir / "jobs.toml").write_text('[settings]\nname = "beta"\nweb = ["alpha"]\nweb_port = 9100\nweb_writes = true\n'
+                                        '[settings.web_bind]\nalpha = "100.64.0.1"\n')
         hdir = tmp / "web-host"
         hdir.mkdir()
-        (hdir / "net.toml").write_text(net_toml("edge", net_settings()))
+        (hdir / "net.toml").write_text(net_toml("alpha", net_settings()))
         g["CONFIG"] = hdir
         hn = net_settings()
-        ok(hn["web"] == ["edge"] and hn["self"] == "edge" and hn["web_port"] == 9100 and hn["web_writes"]
-           and hn["web_bind"] == {"edge": "100.64.0.1"} and "kmbp" in hn["hosts"],
+        ok(hn["web"] == ["alpha"] and hn["self"] == "alpha" and hn["web_port"] == 9100 and hn["web_writes"]
+           and hn["web_bind"] == {"alpha": "100.64.0.1"} and "beta" in hn["hosts"],
            "web: push carries the web settings to the host in net.toml, and the host is a web host")
         ctx = {**CTX, "state": str(tmp / "web-st")}
         argv = web_service_argv(ctx, hn)
         ok(argv[:3] == [CTX["python"], CTX["script"], "web"] and argv[argv.index("--port") + 1] == "9100"
            and argv[argv.index("--bind") + 1] == "100.64.0.1" and argv[-1] == "--allow-writes",
            "web: the service command carries the port, the bind address and the writes flag")
-        ok(web_service_argv(ctx, {**hn, "self": "kwin"}) is None and "--allow-writes" not in web_service_argv(ctx, {**hn, "web_writes": False}),
+        ok(web_service_argv(ctx, {**hn, "self": "gamma"}) is None and "--allow-writes" not in web_service_argv(ctx, {**hn, "web_writes": False}),
            "web: a device outside `web` has no service, and writes are off unless asked for")
     finally:
         g["CONFIG"] = saved
@@ -4432,20 +4478,20 @@ def check_web(ok, tmp):
        f"web: a web host shows every device in master, all and client mode; none turns it off ({scope})")
 
     ts = lambda out: (lambda argv, **k: subprocess.CompletedProcess(argv, 0, out, ""))
-    ok(tailscale_ip(ts("100.64.0.2\nfd7a:115c::1\n"), lambda n: "/x/tailscale", lambda p: True) == "100.64.0.2"
+    ok(tailscale_ip(ts("100.64.0.5\nfd7a:115c::1\n"), lambda n: "/x/tailscale", lambda p: True) == "100.64.0.5"
        and tailscale_ip(ts("fd7a:115c::1\n"), lambda n: "/x/tailscale", lambda p: True) is None
-       and tailscale_ip(ts("100.1.1.1"), lambda n: None, lambda p: False) is None,
+       and tailscale_ip(ts("100.64.0.5"), lambda n: None, lambda p: False) is None,
        "web: the bind address is the Tailscale IPv4; no tailscale means none")
-    nn = {"self": "edge", "web_bind": {"edge": "100.9.9.9"}}
-    ok(web_bind_addr("127.0.0.1", nn, lambda: "100.1.1.1") == "127.0.0.1" and web_bind_addr(None, nn, lambda: "100.1.1.1") == "100.9.9.9"
-       and web_bind_addr(None, {**nn, "web_bind": {}}, lambda: "100.1.1.1") == "100.1.1.1",
+    nn = {"self": "alpha", "web_bind": {"alpha": "100.64.0.5"}}
+    ok(web_bind_addr("127.0.0.1", nn, lambda: "100.64.0.5") == "127.0.0.1" and web_bind_addr(None, nn, lambda: "100.64.0.5") == "100.64.0.5"
+       and web_bind_addr(None, {**nn, "web_bind": {}}, lambda: "100.64.0.5") == "100.64.0.5",
        "web: --bind wins over settings.web_bind, which wins over the Tailscale address")
     try:
         web_bind_addr(None, {**nn, "web_bind": {}}, lambda: None)
         ok(False, "web: no address means no server, never a wildcard")
     except SystemExit:
         ok(True, "")
-    hosts_ok = {h: host_ok(h) for h in ("100.64.0.1:8787", "[::1]:8787", "localhost:1", "edge:8787", "edge.tail1234.ts.net",
+    hosts_ok = {h: host_ok(h) for h in ("100.64.0.1:8787", "[::1]:8787", "localhost:1", "alpha:8787", "alpha.example.ts.net",
                                         "evil.example.com", "evil.com:80", "")}
     ok([k for k, v in hosts_ok.items() if not v] == ["evil.example.com", "evil.com:80", ""], f"web: Host header check ({hosts_ok})")
 
@@ -4497,10 +4543,10 @@ def check_web(ok, tmp):
 
     # a live server on 127.0.0.1, with the outside world stubbed
     calls = []
-    me = {"self": "edge", "hosts": {"kmbp": {"python": "p"}, "kwin": {"python": "w"}}, "status": "master", "web": ["edge"],
+    me = {"self": "alpha", "hosts": {"beta": {"python": "p"}, "gamma": {"python": "w"}}, "status": "master", "web": ["alpha"],
           "web_port": 0, "web_writes": False, "web_bind": {}}
 
-    seeded = {"kmbp": {"host": "kmbp", "received": "2026-10-04T20:00:00+00:00", "rows": [
+    seeded = {"beta": {"host": "beta", "received": "2026-10-04T20:00:00+00:00", "rows": [
         {"id": "j", "sched": "on", "status": "ok", "last": None, "next": None, "detail": "",
          "record": {"status": "ok", "started": "2026-10-04T19:59:00", "duration_s": 1, "slot": "x", "trigger": "scheduled",
                     "steps": [{"id": "main", "status": "ok", "exit": 0, "duration_s": 1, "failed": []}], "preflight": []}}]}}
@@ -4527,27 +4573,44 @@ def check_web(ok, tmp):
             return e.code, e.read().decode()
 
     post = lambda base, body, h=None: http(base + "/api/act", json.dumps(body).encode(), {"X-Takt": "1", **(h or {})})
+    srv, base = serve(True)
+    try:
+        token_net = me
+        token_net["web_token"] = "fake-test-token"
+        ok(http(base + "/")[0] == 401 and http(base + "/api/status")[0] == 401
+           and post(base, {"host": "beta", "id": "j", "verb": "start"})[0] == 401,
+           "web: token protects page, reads and actions")
+        ok(http(base + "/api/status", headers={"Authorization": "Bearer fake-test-token"})[0] == 200,
+           "web: bearer token permits reads")
+        srv.server_address = ("100.64.0.1", srv.server_address[1])
+        token_net.pop("web_token")
+        ok(post(base, {"host": "beta", "id": "j", "verb": "start"})[0] == 403,
+           "web: non-loopback writes require a token")
+    finally:
+        me.pop("web_token", None)
+        srv.shutdown()
+        srv.server_close()
     srv, base = serve(False)
     try:
         code, body = http(base + "/api/status")
         d = json.loads(body)
         by = {(r["host"], r["id"]): r for r in d["rows"]}
-        ok(code == 200 and set(by) == {("edge", "mine"), ("kmbp", "j"), ("kwin", "-")} and by[("kwin", "-")]["status"] == "no report"
-           and d["writes"] is False and "record" not in by[("kmbp", "j")]
-           and "kmbp reported 5 min ago" in d["reports"] and "kwin no report yet" in d["reports"],
+        ok(code == 200 and set(by) == {("alpha", "mine"), ("beta", "j"), ("gamma", "-")} and by[("gamma", "-")]["status"] == "no report"
+           and d["writes"] is False and "record" not in by[("beta", "j")]
+           and "beta reported 5 min ago" in d["reports"] and "gamma no report yet" in d["reports"],
            "web: /api/status has this device's rows and each peer's last report, with its age; a silent peer is a row")
         ok("takt" in http(base + "/")[1] and http(base + "/")[0] == 200, "web: / serves the page")
         n = len(calls)
-        code, body = http(base + "/api/show?host=kmbp&id=j")
-        ok(code == 200 and body.startswith("j  ok") and "step main" in body and "log tails stay on kmbp" in body and len(calls) == n,
+        code, body = http(base + "/api/show?host=beta&id=j")
+        ok(code == 200 and body.startswith("j  ok") and "step main" in body and "log tails stay on beta" in body and len(calls) == n,
            "web: show of a peer comes from its report; the server runs nothing and logs in nowhere")
-        http(base + "/api/show?host=edge&id=mine")
+        http(base + "/api/show?host=alpha&id=mine")
         ok(calls[-1][1:3] == [str(Path(__file__).resolve()), "show"] or calls[-1][2] == "show", "web: show of this device runs locally")
         n = len(calls)
-        ok(http(base + "/api/show?host=nope&id=j")[0] == 400 and http(base + "/api/show?host=edge&id=a%20b")[0] == 400 and len(calls) == n,
+        ok(http(base + "/api/show?host=nope&id=j")[0] == 400 and http(base + "/api/show?host=alpha&id=a%20b")[0] == 400 and len(calls) == n,
            "web: an unknown device or a bad job id runs nothing")
         ok(http(base + "/api/status", headers={"Host": "evil.example.com"})[0] == 403, "web: a foreign Host header is refused")
-        ok(post(base, {"host": "kmbp", "id": "j", "verb": "start"})[0] == 403 and len(calls) == n,
+        ok(post(base, {"host": "beta", "id": "j", "verb": "start"})[0] == 403 and len(calls) == n,
            "web: without --allow-writes a POST starts nothing")
     finally:
         srv.shutdown()
@@ -4556,13 +4619,13 @@ def check_web(ok, tmp):
     try:
         ok(json.loads(http(base + "/api/status")[1])["writes"] is True, "web: with --allow-writes the page gets the buttons")
         n = len(calls)
-        code, _ = post(base, {"host": "kmbp", "id": "j", "verb": "start"})
+        code, _ = post(base, {"host": "beta", "id": "j", "verb": "start"})
         ok(code == 200 and len(calls) == n + 1 and calls[-1][-1].endswith("start j --allow-writes"),
            "web: with --allow-writes a POST runs the verb on that device")
-        ok(http(base + "/api/act", json.dumps({"host": "kmbp", "id": "j", "verb": "start"}).encode())[0] == 403
-           and post(base, {"host": "kmbp", "id": "j", "verb": "start"}, {"Origin": "http://evil.example.com"})[0] == 403 and len(calls) == n + 1,
+        ok(http(base + "/api/act", json.dumps({"host": "beta", "id": "j", "verb": "start"}).encode())[0] == 403
+           and post(base, {"host": "beta", "id": "j", "verb": "start"}, {"Origin": "http://evil.example.com"})[0] == 403 and len(calls) == n + 1,
            "web: a POST needs the X-Takt header and no foreign Origin (CSRF)")
-        ok(post(base, {"host": "kmbp", "id": "j", "verb": "rm"})[0] == 400 and post(base, {"host": "kmbp", "id": "j; rm", "verb": "start"})[0] == 400
+        ok(post(base, {"host": "beta", "id": "j", "verb": "rm"})[0] == 400 and post(base, {"host": "beta", "id": "j; rm", "verb": "start"})[0] == 400
            and len(calls) == n + 1, "web: only start, enable and disable run, and only for a plain job id")
     finally:
         srv.shutdown()
@@ -4576,44 +4639,60 @@ def check_web(ok, tmp):
 def check_web_reports(ok, tmp):
     """Peers push their rows to the web host; the tailnet says who is calling."""
     import urllib.error
-    net = {"self": "edge", "hosts": {"kmbp": {}, "kwin": {}}, "status": "master", "web": ["edge"], "web_port": 0,
+    net = {"self": "alpha", "hosts": {"beta": {}, "gamma": {}}, "status": "master", "web": ["alpha"], "web_port": 0,
            "web_writes": False, "web_bind": {}}
     st = tmp / "reports-st"
     app = WebApp(net, tmp / "nospec.toml", st, False, local_rows=lambda: [],
-                 whois=lambda ip: {"100.1.1.2": "kwin", "100.1.1.3": "evil", "100.1.1.4": "edge"}.get(ip),
+                 whois=lambda ip: {"100.64.0.2": "gamma", "100.64.0.3": "evil", "100.64.0.4": "alpha"}.get(ip),
                  now=lambda: datetime(2026, 10, 4, 21, 0, tzinfo=timezone.utc))
     row = {"id": "disk-watch", "sched": "on", "status": "partial", "last": "2026-10-04T23:00:42", "next": None,
            "detail": "D: 9.4% free", "record": {"status": "partial", "steps": [], "preflight": []}, "junk": "x" * 10}
-    ok(app.receive("100.1.1.2", {"host": "kwin", "rows": [row]}) == (200, "ok") and (st / "reports/kwin.json").exists(),
-       "report: the tailnet's kwin may report as kwin, and the report is kept on disk")
-    got = {r["id"]: r for r in app.rows()["rows"] if r["host"] == "kwin"}
+    ok(app.receive("100.64.0.2", {"host": "gamma", "rows": [row]}) == (200, "ok") and (st / "reports/gamma.json").exists(),
+       "report: the tailnet's gamma may report as gamma, and the report is kept on disk")
+    got = {r["id"]: r for r in app.rows()["rows"] if r["host"] == "gamma"}
     ok(got["disk-watch"]["status"] == "partial" and "junk" not in got["disk-watch"] and "record" not in got["disk-watch"],
        "report: the page shows the reported rows, only the known fields")
-    ok(app.receive("100.1.1.2", {"host": "kmbp", "rows": []})[0] == 403, "report: a device cannot report as another")
-    ok(app.receive("100.9.9.9", {"host": "kwin", "rows": []})[0] == 403, "report: an address the tailnet does not know is refused")
-    ok(app.receive("100.1.1.4", {"host": "edge", "rows": []})[0] == 403 and app.receive("100.1.1.3", {"host": "evil", "rows": []})[0] == 403,
+    ok(app.receive("100.64.0.2", {"host": "beta", "rows": []})[0] == 403, "report: a device cannot report as another")
+    ok(app.receive("100.64.0.5", {"host": "gamma", "rows": []})[0] == 403, "report: an address the tailnet does not know is refused")
+    ok(app.receive("100.64.0.4", {"host": "alpha", "rows": []})[0] == 403 and app.receive("100.64.0.3", {"host": "evil", "rows": []})[0] == 403,
        "report: a tailnet device that is not in the takt-net, or the web host itself, cannot report")
-    ok(app.receive("100.1.1.2", {"host": "kwin", "rows": "x"})[0] == 400 and app.receive("100.1.1.2", {})[0] == 400,
+    ok(app.receive("100.64.0.2", {"host": "gamma", "rows": "x"})[0] == 400 and app.receive("100.64.0.2", {})[0] == 400,
        "report: a malformed report is refused")
     again = WebApp(net, tmp / "nospec.toml", st, False, local_rows=lambda: [], whois=lambda ip: None)
-    ok(again.reports.get("kwin", {}).get("rows", [{}])[0].get("id") == "disk-watch", "report: reports survive a restart")
-    ok(again.show("kwin", "disk-watch")[0] == 200 and again.show("kwin", "nope")[0] == 404, "report: show reads the reported record")
+    ok(again.reports.get("gamma", {}).get("rows", [{}])[0].get("id") == "disk-watch", "report: reports survive a restart")
+    ok(again.show("gamma", "disk-watch")[0] == 200 and again.show("gamma", "nope")[0] == 404, "report: show reads the reported record")
 
     sent = []
 
     def post(url, body, timeout=5):
         sent.append((url, json.loads(body), timeout))
         return 200
-    res = send_reports({"self": "kwin", "web": ["edge", "kwin"], "web_port": 8787, "web_bind": {}}, [{"id": "a"}],
-                       post=post, finder=lambda peer=None, timeout=None: {"edge": "100.64.0.1"}.get(peer))
-    ok(res == {"edge": "ok"} and [x[:2] for x in sent] == [("http://100.64.0.1:8787/api/report", {"host": "kwin", "rows": [{"id": "a"}]})]
+    res = send_reports({"self": "gamma", "web": ["alpha", "gamma"], "web_port": 8787, "web_bind": {}}, [{"id": "a"}],
+                       post=post, finder=lambda peer=None, timeout=None: {"alpha": "100.64.0.1"}.get(peer))
+    ok(res == {"alpha": "ok"} and [x[:2] for x in sent] == [("http://100.64.0.1:8787/api/report", {"host": "gamma", "rows": [{"id": "a"}]})]
        and sent[0][2] <= 5,
        "report: a device sends its rows to every web host but itself, at its Tailscale address")
 
+    opened, real_open = [], urllib.request.OpenerDirector.open
+    class ReportResponse:
+        status = 200
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            pass
+    urllib.request.OpenerDirector.open = lambda self, req, timeout=None: (opened.append(req), ReportResponse())[1]
+    try:
+        result = send_reports({"self": "gamma", "web": ["alpha"], "web_token": "fake-token"}, [],
+                              finder=lambda **kw: "100.64.0.1")
+        ok(result == {"alpha": "ok"} and opened[0].get_header("Authorization") == "Bearer fake-token",
+           "report: takt sends the shared web token")
+    finally:
+        urllib.request.OpenerDirector.open = real_open
+
     def down(url, body, timeout=5):
         raise urllib.error.URLError("connection refused")
-    res = send_reports({"self": "kwin", "web": ["edge"], "web_port": 8787, "web_bind": {"edge": "10.0.0.5"}}, [], post=down)
-    ok(res["edge"].startswith("URLError") , "report: a web host that is down is an error string, never an exception")
+    res = send_reports({"self": "gamma", "web": ["alpha"], "web_port": 8787, "web_bind": {"alpha": "10.0.0.5"}}, [], post=down)
+    ok(res["alpha"].startswith("URLError") , "report: a web host that is down is an error string, never an exception")
     g = globals()
     saved = g["CONFIG"]
     try:
@@ -4656,17 +4735,17 @@ def check_pub_review1(ok, tmp):
        "owned: whole paths, parsed from the unit (no prefix match; & and spaces are fine)")
 
     # concurrent reports of one device
-    net = {"self": "edge", "hosts": {"kwin": {}}, "status": "master", "web": ["edge"], "web_port": 0, "web_writes": False, "web_bind": {}}
-    app = WebApp(net, tmp / "x.toml", tmp / "pr1-web", False, local_rows=lambda: [], whois=lambda ip: "kwin")
+    net = {"self": "alpha", "hosts": {"gamma": {}}, "status": "master", "web": ["alpha"], "web_port": 0, "web_writes": False, "web_bind": {}}
+    app = WebApp(net, tmp / "x.toml", tmp / "pr1-web", False, local_rows=lambda: [], whois=lambda ip: "gamma")
     results, bar = [], threading.Barrier(8)
 
     def one(i):
         bar.wait()
-        results.append(app.receive("100.1.1.2", {"host": "kwin", "rows": [{"id": f"j{i}"}]}))
+        results.append(app.receive("100.64.0.2", {"host": "gamma", "rows": [{"id": f"j{i}"}]}))
     ts = [threading.Thread(target=one, args=(i,)) for i in range(8)]
     [t.start() for t in ts]
     [t.join() for t in ts]
-    saved = json.loads((tmp / "pr1-web/reports/kwin.json").read_text())
+    saved = json.loads((tmp / "pr1-web/reports/gamma.json").read_text())
     ok(results == [(200, "ok")] * 8 and len(saved["rows"]) == 1, "report: 8 concurrent reports of one device all land, one file")
 
     # catch_up = "skip" with a logon or event trigger
@@ -4716,13 +4795,13 @@ def check_pub_review1(ok, tmp):
 
     def finder(peer=None, timeout=None):
         seen.setdefault("lookup", timeout)
-        return "100.1.1.1"
+        return "100.64.0.5"
 
     def post(url, body, timeout=None):
         seen.setdefault("post", timeout)
         return 200
     ticks = iter([0, 0, 7.8, 7.9, 8.6])
-    res = send_reports({"self": "kwin", "web": ["a", "b"], "web_port": 1, "web_bind": {}}, [], post=post, finder=finder,
+    res = send_reports({"self": "gamma", "web": ["a", "b"], "web_port": 1, "web_bind": {}}, [], post=post, finder=finder,
                        budget=8, clock=lambda: next(ticks))
     ok(res["a"] == "ok" and seen["lookup"] <= 3 and seen["post"] <= 5 and res["b"].startswith("skipped"),
        "report: lookup and HTTP share one deadline; a web host after it is skipped")
@@ -4754,18 +4833,18 @@ def check_pub_review2(ok, tmp):
     except ValueError:
         ok(True, "")
     # reports: plain types only, on receive and on load; a bad record is an error, not a crash
-    net = {"self": "edge", "hosts": {"kwin": {}}, "status": "master", "web": ["edge"], "web_port": 0, "web_writes": False, "web_bind": {}}
+    net = {"self": "alpha", "hosts": {"gamma": {}}, "status": "master", "web": ["alpha"], "web_port": 0, "web_writes": False, "web_bind": {}}
     st = tmp / "pr2-web"
-    app = WebApp(net, tmp / "x.toml", st, False, local_rows=lambda: [], whois=lambda ip: "kwin")
-    ok(app.receive("1", {"host": "kwin", "rows": [{"id": "j", "last": {"x": 1}, "status": ["ok"], "record": {"steps": [1]}}]}) == (200, "ok"),
+    app = WebApp(net, tmp / "x.toml", st, False, local_rows=lambda: [], whois=lambda ip: "gamma")
+    ok(app.receive("1", {"host": "gamma", "rows": [{"id": "j", "last": {"x": 1}, "status": ["ok"], "record": {"steps": [1]}}]}) == (200, "ok"),
        "report: odd field types are accepted, reduced")
-    r = app.reports["kwin"]["rows"][0]
+    r = app.reports["gamma"]["rows"][0]
     ok(isinstance(r["last"], str) and isinstance(r["status"], str), "report: a non-scalar field is kept as text")
-    ok(app.show("kwin", "j")[0] == 502, "report: a record takt cannot read is a 502, not an exception")
-    (st / "reports/kwin.json").write_text(json.dumps({"host": "kwin", "rows": [{"id": "j", "next": [1, 2], "record": "x"}]}))
+    ok(app.show("gamma", "j")[0] == 502, "report: a record takt cannot read is a 502, not an exception")
+    (st / "reports/gamma.json").write_text(json.dumps({"host": "gamma", "rows": [{"id": "j", "next": [1, 2], "record": "x"}]}))
     (st / "reports/kbad.json").write_text("[1]")
     again = WebApp(net, tmp / "x.toml", st, False, local_rows=lambda: [], whois=lambda ip: None)
-    ok(isinstance(again.reports["kwin"]["rows"][0]["next"], str) and again.reports["kwin"]["rows"][0]["record"] is None
+    ok(isinstance(again.reports["gamma"]["rows"][0]["next"], str) and again.reports["gamma"]["rows"][0]["record"] is None
        and "kbad" not in again.reports, "report: a stored report is cleaned on load; a broken one is dropped")
     # negative Content-Length is a bad request on both endpoints
     srv = ThreadingHTTPServer(("127.0.0.1", 0), web_handler(app))
@@ -4797,11 +4876,11 @@ def check_pub_review3(ok, tmp):
        and not pulled_for(st, "a", datetime(2026, 10, 4, 16)),
        "run: a queued run for an older slot is obsolete after a pull-in recorded a newer one")
     try:
-        remote_argv("edge", ["start", "\\--allow-writes"], cfg={})
+        remote_argv("alpha", ["start", "\\--allow-writes"], cfg={})
         ok(False, "remote: a backslash in a forwarded argument is refused")
     except ValueError:
         ok(True, "")
-    ok(remote_argv("kwin", ["status"], cfg={"python": "C:\\Py\\python.exe"})[-1].startswith("C:\\Py"),
+    ok(remote_argv("gamma", ["status"], cfg={"python": "C:\\Py\\python.exe"})[-1].startswith("C:\\Py"),
        "remote: the python setting may still be a Windows path")
     for line in ("/bin/echo hello 1>> log", "/bin/echo hello 3>> log"):
         try:
@@ -4829,7 +4908,7 @@ def check_pub_review3(ok, tmp):
 
 def check_plans_apply(ok, tmp):
     """Every install plan, with the web service, applies: each write is bytes and lands on disk.
-    (The systemd web unit was planned as text and crashed apply_plan on edge, 2026-10-04.)"""
+    (The systemd web unit was planned as text and crashed apply_plan on alpha, 2026-10-04.)"""
     spec = {"j": mkjob("j", schedule="0 * * * *")}
     for be in ("launchd", "systemd", "schtasks"):
         d = tmp / f"apply-{be}"
@@ -5115,20 +5194,45 @@ def check_update(ok, tmp):
     tok.write_text("tk_test123\n")
     spec.write_text(f'[settings]\nnotify_token = {json.dumps(str(tok))}\n\n[job.a]\ncommand = ["true"]\nnotify = "https://n.example/t"\n')
     ok(load_spec(spec)["a"]["notify_token"] == str(tok), "notify_token: the jobs get it from settings")
-    seen, real_open = [], urllib.request.urlopen
+    seen, real_open = [], urllib.request.OpenerDirector.open
 
     class Resp:
         def read(self):
             return b""
-    urllib.request.urlopen = lambda req, timeout=None: (seen.append(dict(req.header_items())), Resp())[1]
+    urllib.request.OpenerDirector.open = lambda self, req, timeout=None: (seen.append(dict(req.header_items())), Resp())[1]
     try:
         err = deliver("https://n.example/t", "takt h: a", "x", str(tok))
         missing = deliver("https://n.example/t", "takt h: a", "x", str(d / "no-such-token"))
     finally:
-        urllib.request.urlopen = real_open
+        urllib.request.OpenerDirector.open = real_open
     ok(err is None and seen and seen[0].get("Authorization") == "Bearer tk_test123",
        f"notify_token: sent as a bearer token: {seen}")
     ok(isinstance(missing, str) and len(seen) == 1, "notify_token: a missing token file is a failed send, not a crash")
+    redirect = NoRedirect()
+    ok(redirect.redirect_request(None, None, 302, "Found", {}, "https://example.com/") is None,
+       "notify_token: authenticated redirects are refused")
+    received = []
+    class RedirectNotice(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+        def do_POST(self):
+            received.append(self.path)
+            self.send_response(302)
+            self.send_header("Location", "/target")
+            self.end_headers()
+        def do_GET(self):
+            received.append(self.path)
+            self.send_response(200)
+            self.end_headers()
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), RedirectNotice)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        error = deliver(f"http://127.0.0.1:{srv.server_port}/notice", "test", "test", str(tok))
+        ok(error and "302" in error and received == ["/notice"],
+           "notify_token: a real redirect fails without forwarding the token")
+    finally:
+        srv.shutdown()
+        srv.server_close()
     # takt update, against a copy of this file and a fake GitHub
     me = Path(__file__).read_bytes()
     spec.write_text('[job.a]\ncommand = ["true"]\n')
@@ -5141,22 +5245,33 @@ def check_update(ok, tmp):
     newer = me + b"\n# newer\n"
     f = copy("git")
     (d / "git" / ".git").mkdir()
-    ok(update(spec, fetch=lambda u: newer, script=f, say=quiet) == 0 and f.read_bytes() == me,
+    ok(update(spec, "main", fetch=lambda u: newer, script=f, say=quiet) == 0 and f.read_bytes() == me,
        "update: a git checkout is left to git")
     f = copy("same")
-    ok(update(spec, fetch=lambda u: me, script=f, say=quiet) == 0 and f.read_bytes() == me, "update: the same file is up to date")
+    ok(update(spec, "main", fetch=lambda u: me, script=f, say=quiet) == 0 and f.read_bytes() == me, "update: the same file is up to date")
     f = copy("down")
     def offline(u):
         raise OSError("no network")
-    ok(update(spec, fetch=offline, script=f, say=quiet) == 1 and f.read_bytes() == me, "update: a failed fetch keeps the file")
+    ok(update(spec, "main", fetch=offline, script=f, say=quiet) == 1 and f.read_bytes() == me, "update: a failed fetch keeps the file")
     f = copy("broken")
     # no jobs file: only the start check stands between a broken download and the installed takt
-    ok(update(d / "no-such-jobs.toml", fetch=lambda u: b"raise SystemExit(3)\n", script=f, say=quiet) == 1
+    ok(update(d / "no-such-jobs.toml", "main", fetch=lambda u: b"raise SystemExit(3)\n", script=f, say=quiet) == 1
        and f.read_bytes() == me, "update: a new file that does not start is not installed")
     rejects = me.replace(b"def load_spec(path) -> dict:\n", b"def load_spec(path) -> dict:\n    raise ValueError('new code rejects this spec')\n", 1)
     f = copy("rejects")
-    ok(update(spec, fetch=lambda u: rejects, script=f, say=quiet) == 1 and f.read_bytes() == me,
+    ok(update(spec, "main", fetch=lambda u: rejects, script=f, say=quiet) == 1 and f.read_bytes() == me,
        "update: a new file that cannot load this jobs file is not installed")
+    f = copy("release")
+    urls = []
+    def releases(url):
+        urls.append(url)
+        return (json.dumps([{"name": "v0.1.0"}, {"name": "v0.3.0"}, {"name": "v0.3.0-rc1"}]).encode()
+                if "api.github.com" in url else newer)
+    ok(update(spec, fetch=releases, script=f, say=quiet) == 0 and f.read_bytes() == newer
+       and urls[-1] == UPDATE_URL.format(ref="v0.3.0"), "update: default picks newest stable release")
+    f = copy("no-downgrade")
+    ok(update(spec, fetch=lambda u: b'[{"name":"v0.1.0"}]', script=f, say=quiet) == 0
+       and f.read_bytes() == me, "update: default never downgrades")
     f = copy("good")
     os.chmod(f, 0o755)
     urls = []

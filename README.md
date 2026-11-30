@@ -77,8 +77,8 @@ $ takt status -A
 HOST   ID            SCHED  STATUS  LAST         NEXT         DETAIL
 local  owa-reseed    -      never   -            -
 local  yaams-ingest  -      never   -            -
-edge   probe         on     ok      10-02 20:10  10-02 20:15
-kwin   probe         on     ok      10-02 22:10  10-02 22:15
+alpha   probe         on     ok      10-02 20:10  10-02 20:15
+gamma   probe         on     ok      10-02 22:10  10-02 22:15
 ```
 
 ## Docs
@@ -93,3 +93,5 @@ kwin   probe         on     ok      10-02 22:10  10-02 22:15
 ## License
 
 [MIT](LICENSE)
+
+Set `settings.web_token` to a shared secret to require `Authorization: Bearer <token>` on every dashboard and API request. The `TAKT_WEB_TOKEN` environment variable overrides this setting. Configure your browser or proxy to send this header. On a non-loopback listener, operator actions require this token. takt includes the configured token in reports to other hosts. `push` copies the setting to each host. Protect the jobs and net configuration files. Use HTTPS outside a trusted tailnet.

@@ -63,7 +63,7 @@ A web device is a viewer. It shows every device in the takt-net, also when `sett
 
 `settings.status` still controls `takt status -A` and the TUI on that device. A web device in `master` mode shows all devices on its page and a pointer to the master on the command line.
 
-Each row has a host, a job, `SCHED`, `STATUS`, the last run, the next run and a detail. The rows of this device are read when the page asks. The rows of the other devices come from their last report. The header shows the age of each report, for example `kmbp reported 3 min ago · kwin no report yet`.
+Each row has a host, a job, `SCHED`, `STATUS`, the last run, the next run and a detail. The rows of this device are read when the page asks. The rows of the other devices come from their last report. The header shows the age of each report, for example `beta reported 3 min ago · gamma no report yet`.
 
 ## Reports from the other devices
 
@@ -75,7 +75,7 @@ The web device does not log in to other devices. Each device sends its own rows 
 - The device finds the web device with `tailscale ip -4 <name>`, so MagicDNS is not necessary. `[settings.web_bind]` overrides the address.
 - On macOS with the Tailscale app, set `[settings.web_bind]` for each web device. Under launchd the app binary prints "The Tailscale GUI failed to start" instead of an address, so the lookup fails and every report goes to the bare name, which does not resolve. The job log shows `report to <name>: URLError: ... nodename nor servname provided`.
 
-The web device accepts a report only if Tailscale confirms the sender. It runs `tailscale whois` on the address of the caller. The first part of the machine name (`kmbp` in `kmbp.example.ts.net`) must be the device that the report names, and that device must be a member of the takt-net. If Tailscale does not know the address, or if the `tailscale` command is missing, the report is refused. A report holds rows only. It cannot run anything.
+The web device accepts a report only if Tailscale confirms the sender. It runs `tailscale whois` on the address of the caller. The first part of the machine name (`beta` in `beta.example.ts.net`) must be the device that the report names, and that device must be a member of the takt-net. If Tailscale does not know the address, or if the `tailscale` command is missing, the report is refused. A report holds rows only. It cannot run anything.
 
 The web device keeps the last report of each device in `<state>/reports/<device>.json`, so a restart keeps them. When a device is asleep or offline, the page shows its last report and the age of that report.
 
@@ -142,3 +142,5 @@ Run it by hand to try it. Use `--bind 127.0.0.1` to test on one machine. Press `
 
 - Login, TLS and users. The tailnet is the boundary. For TLS, see "Behind a reverse proxy". Add them if the page must be open to more than one person.
 - Live logs and run history. The page shows the last record, as `takt show` does.
+
+Set `settings.web_token` to a shared secret to require `Authorization: Bearer <token>` on every dashboard and API request. The `TAKT_WEB_TOKEN` environment variable overrides this setting. Configure your browser or proxy to send this header. On a non-loopback listener, operator actions require this token. takt includes the configured token in reports to other hosts. `push` copies the setting to each host. Protect the jobs and net configuration files. Use HTTPS outside a trusted tailnet.
