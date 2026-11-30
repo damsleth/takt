@@ -1242,11 +1242,12 @@ def tick_due(spec, ids, state: Path, now, at_load=False):
         req = state / "start" / jid
         try:
             asked = time.time() - float(req.read_text()) <= START_TTL
-        except OSError:
-            asked = False
+            stale = not asked
+        except OSError:  # no request; one written after this read is left for the next tick
+            asked = stale = False
         except ValueError:
-            asked = None
-        if asked is False and req.exists() or asked is None:  # an old or broken request is dropped, as take_start does
+            asked, stale = False, True
+        if stale:  # an old or broken request is dropped, as take_start does
             req.unlink(missing_ok=True)
         if asked:
             due.append(jid)
