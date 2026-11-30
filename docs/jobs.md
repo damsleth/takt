@@ -188,7 +188,7 @@ restrict,from="100.64.0.10" ssh-ed25519 AAAA... takt:backup
 
 `command="..."` limits the key to one command, for example `rrsync` for one directory.
 
-If the server runs Tailscale SSH (`tailscale set --ssh`), connections over the tailnet bypass `authorized_keys`: Tailscale signs in the device, and the key and its limits are not used. Set the limits in the tailnet policy, or connect to the regular ssh server.
+If the server runs Tailscale SSH (`tailscale set --ssh`), connections over the tailnet bypass `authorized_keys`: Tailscale signs in the device, and the key and its limits are not used. Tailscale SSH takes only port 22. Let sshd also listen on a second port of the tailnet address, for example 2222, and point the job at that port with a `Host` alias. Your own logins keep Tailscale SSH, and the job key gets its limits.
 
 ## Preflight checks
 
