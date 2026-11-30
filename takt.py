@@ -846,7 +846,8 @@ def deliver(url, title, text, token=None):
     a bearer token (settings.notify_token); it is read at each send. -> None, or why it failed."""
     if url.startswith("ntfy://"):
         url = "https://ntfy.sh/" + url[len("ntfy://"):]
-    headers = {"Title": title.encode("ascii", "replace").decode()}
+    # Cloudflare in front of a self-hosted ntfy refuses urllib's default agent (error 1010, HTTP 403)
+    headers = {"Title": title.encode("ascii", "replace").decode(), "User-Agent": f"takt/{__version__}"}
     try:
         if token:
             headers["Authorization"] = "Bearer " + Path(os.path.expanduser(token)).read_text(encoding="utf-8").strip()
@@ -5458,8 +5459,8 @@ def check_update(ok, tmp):
         missing = deliver("https://n.example/t", "takt h: a", "x", str(d / "no-such-token"))
     finally:
         urllib.request.OpenerDirector.open = real_open
-    ok(err is None and seen and seen[0].get("Authorization") == "Bearer tk_test123",
-       f"notify_token: sent as a bearer token: {seen}")
+    ok(err is None and seen and seen[0].get("Authorization") == "Bearer tk_test123"
+       and seen[0].get("User-agent") == f"takt/{__version__}", f"notify: a bearer token and takt's own user agent: {seen}")
     ok(isinstance(missing, str) and len(seen) == 1, "notify_token: a missing token file is a failed send, not a crash")
     redirect = NoRedirect()
     ok(redirect.redirect_request(None, None, 302, "Found", {}, "https://example.com/") is None,
