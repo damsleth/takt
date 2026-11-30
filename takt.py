@@ -261,8 +261,10 @@ def normalize(jid, j) -> dict:
            "after": list(j.get("after", [])), "needs": list(j.get("needs", [])),
            "wants": list(j.get("wants", [])), "bundle": j.get("bundle"),
            "lock_timeout": int(j.get("lock_timeout", 900)), "replaces": list(j.get("replaces", [])),
-           "on_event": j.get("on_event"), "notify": j.get("notify"),
+           "on_event": j.get("on_event"), "notify": j.get("notify"), "ssh_key": j.get("ssh_key"),
            "notify_after": int(j.get("notify_after", 1)), "steps": steps}
+    if job["ssh_key"] is not None and not (isinstance(job["ssh_key"], str) and job["ssh_key"]):
+        raise ValueError(f"job {jid}: ssh_key is the path of a private key file")
     if job["notify"] is not None and not notify_ok(job["notify"]):
         raise ValueError(f"job {jid}: notify is ntfy://<topic> or an http(s):// URL with a host")
     if job["notify_after"] < 1:
@@ -366,6 +368,8 @@ def toml_job(j) -> str:
         out.append(f"bundle = {toml_val(j['bundle'])}")
     if j["lock_timeout"] != 900:
         out.append(f"lock_timeout = {j['lock_timeout']}")
+    if j.get("ssh_key"):
+        out.append(f"ssh_key = {toml_val(j['ssh_key'])}")
     if j.get("notify"):
         out.append(f"notify = {toml_val(j['notify'])}")
     if j.get("notify_after", 1) != 1:
@@ -590,6 +594,10 @@ def preflight(job, cache=None):
         for n in job[key]:
             ok, detail = check_need(n, cache)
             rows.append({"need": need_label(n), "hard": hard, "ok": ok, "detail": detail})
+    if sk := job.get("ssh_key"):  # a missing key would fall back to the agent and prompt, so skip instead
+        p = os.path.expanduser(sk)
+        can = os.access(p, os.R_OK)
+        rows.append({"need": "ssh_key", "hard": True, "ok": can, "detail": f"{'can' if can else 'cannot'} read {p}"})
     return rows
 
 
@@ -665,7 +673,7 @@ def kill_tree(pid):
 DRAIN_S = 5  # seconds to read what a killed step left in its pipe
 
 
-def run_step(step):
+def run_step(step, env=None):
     t0 = time.time()
     rec = {"id": step["id"], "exit": None, "failed": [], "note": None}
     out_f = err_f = None
@@ -674,7 +682,7 @@ def run_step(step):
         out_f = _open_log(step["stdout"])
         err_f = _open_log(step["stderr"])
         p = subprocess.Popen(step["command"], stdout=subprocess.PIPE if cap else (out_f or None),
-                             stderr=err_f or None, **NO_WINDOW, **inherit_locks())
+                             stderr=err_f or None, env=env, **NO_WINDOW, **inherit_locks())
         try:
             out, _ = p.communicate(timeout=step.get("timeout"))
         except subprocess.TimeoutExpired:
@@ -724,7 +732,9 @@ def job_status(steps):
 def _execute(job, slot, trigger, pulled_by, pre):
     t0 = time.time()
     started = datetime.now().isoformat(timespec="seconds")
-    steps = [run_step(s) for s in job["steps"]]  # `;` semantics: a failed step does not stop the next
+    # the user's ssh config maps TAKT_SSH_KEY to IdentityFile (docs/jobs.md#ssh-keys)
+    env = {**os.environ, "TAKT_SSH_KEY": os.path.expanduser(job["ssh_key"])} if job.get("ssh_key") else None
+    steps = [run_step(s, env) for s in job["steps"]]  # `;` semantics: a failed step does not stop the next
     st = job_status(steps)
     return {"id": job["id"], "slot": slot.isoformat(), "trigger": trigger, "pulled_by": pulled_by,
             "started": started, "duration_s": round(time.time() - t0, 2), "status": st,
@@ -3085,6 +3095,7 @@ def self_check():
         check_owa_reseed(ok, tmp)
         check_status_scope(ok, tmp)
         check_windows_jobs(ok, tmp)
+        check_ssh_key(ok, tmp)
         check_owned(ok, tmp)
         check_web(ok, tmp)
         check_plans_apply(ok, tmp)
@@ -4269,6 +4280,31 @@ def check_status_scope(ok, tmp):
             ok(True, "")
     finally:
         g["CONFIG"] = saved
+
+
+def check_ssh_key(ok, tmp):
+    """ssh_key: steps get TAKT_SSH_KEY; a missing key skips the job instead of falling back to the agent."""
+    d = tmp / "sshkey"
+    d.mkdir()
+    key, seen = d / "id_job", d / "seen.txt"
+    key.write_text("k")
+    dump = [PY, "-c", "import os, sys; open(sys.argv[1], 'w').write(os.environ.get('TAKT_SSH_KEY', '-'))", str(seen)]
+    spec = write_spec(d, mkjob("k", ssh_key=str(key), command=dump), mkjob("plain", command=dump))
+    sp = load_spec(spec)  # through the TOML round trip, as the scheduler runs it
+    run_job(sp, "k", d / "st", say=lambda *_: None)
+    ok(seen.read_text() == str(key), "ssh_key: the step sees TAKT_SSH_KEY")
+    run_job(sp, "plain", d / "st", say=lambda *_: None)
+    ok(seen.read_text() == "-", "ssh_key: a job without ssh_key gets no TAKT_SSH_KEY")
+    key.unlink()
+    seen.unlink()
+    code = run_job(sp, "k", d / "st", say=lambda *_: None)
+    ok(code == 2 and not seen.exists() and "ssh_key" in read_record(d / "st", "k")["note"],
+       "ssh_key: a missing key skips the job")
+    try:
+        mkjob("x", ssh_key=3)
+        ok(False, "spec: a non-string ssh_key is rejected")
+    except ValueError:
+        ok(True, "")
 
 
 def check_windows_jobs(ok, tmp):

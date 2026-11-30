@@ -46,6 +46,7 @@ A job is a `[job.<id>]` table. The id can contain letters, digits, `-` and `_`, 
 | `run_at_load` | `false` | Also run the job when the scheduler loads it (at login). |
 | `on_event` | none | Windows only. An event query (the XML of a Task Scheduler event trigger) that also starts the job, for example a Remote Desktop session event. launchd and systemd refuse a job with `on_event`. |
 | `bundle` | none | macOS only. The `AssociatedBundleIdentifiers` value of the plist. |
+| `ssh_key` | none | The path of a private key file that ssh uses for this job. See [SSH keys](#ssh-keys). |
 | `replaces` | `[]` | Old schedules that `install` retires. See [replaces](#replaces). |
 | `notify` | none | Where takt sends notices: `ntfy://<topic>` (ntfy.sh), or an `http://` or `https://` URL that takes a POST. See [Notifications](#notifications). |
 | `notify_after` | `1` | The number of bad runs in a row before takt sends one alert. |
@@ -149,6 +150,45 @@ Limits:
 A schedule that never matches a date (`0 0 30 2 *`) is an error when takt loads the file. Sparse schedules work: takt searches for slots across 8 years, so a yearly job or a job on 29 February finds its slot.
 
 Schedules use the clock of the host that runs the job.
+
+## SSH keys
+
+A scheduled job cannot answer a passphrase prompt or a 1Password approval. Give the job its own key without a passphrase:
+
+```sh
+ssh-keygen -t ed25519 -N '' -C 'takt:backup' -f ~/.ssh/takt_backup
+```
+
+```toml
+[job.backup]
+ssh_key = "~/.ssh/takt_backup"
+```
+
+takt sets `TAKT_SSH_KEY` to the expanded path for each step of the job. If takt cannot read the file, it skips the job. It does not let ssh fall back to the agent.
+
+ssh does not read `TAKT_SSH_KEY` by itself. Add this block to the top of `~/.ssh/config` (macOS and Linux), before each other line:
+
+```
+Match exec "printenv TAKT_SSH_KEY"
+  IdentityFile ${TAKT_SSH_KEY}
+  IdentitiesOnly yes
+  IdentityAgent none
+  ControlMaster no
+  ControlPath none
+Match all
+```
+
+ssh uses the first value that it finds, so the block must come first. `Match all` ends the block. Without it, an `Include` below the block applies only to takt jobs. `ControlPath none` stops the job from using an open shared connection, which is logged in with a different key. Then `ssh`, `rsync` and `git` in the job use only that key and never ask the agent.
+
+takt cannot limit what the key can do. Each process that runs as you can read the file. Set the limit on the server, in `authorized_keys`:
+
+```
+restrict,from="100.64.0.10" ssh-ed25519 AAAA... takt:backup
+```
+
+`command="..."` limits the key to one command, for example `rrsync` for one directory.
+
+If the server runs Tailscale SSH (`tailscale set --ssh`), connections over the tailnet bypass `authorized_keys`: Tailscale signs in the device, and the key and its limits are not used. Set the limits in the tailnet policy, or connect to the regular ssh server.
 
 ## Preflight checks
 
