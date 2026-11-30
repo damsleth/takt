@@ -45,7 +45,7 @@ A job is a `[job.<id>]` table. The id can contain letters, digits, `-` and `_`, 
 | `catch_up` | `"run-once"` | After a sleep, `run-once` runs a missed slot once. `skip` drops a start that is more than 5 minutes late. `skip` cannot be used with `run_at_load` or `on_event`, because takt cannot tell those starts from a late slot. |
 | `run_at_load` | `false` | Also run the job when the scheduler loads it (at login). |
 | `on_event` | none | Windows only. An event query (the XML of a Task Scheduler event trigger) that also starts the job, for example a Remote Desktop session event. launchd and systemd refuse a job with `on_event`. |
-| `bundle` | none | macOS only. The `AssociatedBundleIdentifiers` value of the plist. |
+| `bundle` | none | macOS only. Added to `AssociatedBundleIdentifiers` of the agent of the jobs file. |
 | `ssh_key` | none | The path of a private key file that ssh uses for this job. See [SSH keys](#ssh-keys). |
 | `replaces` | `[]` | Old schedules that `install` retires. See [replaces](#replaces). |
 | `notify` | none | Where takt sends notices: `ntfy://<topic>` (ntfy.sh), or an `http://` or `https://` URL that takes a POST. See [Notifications](#notifications). |

@@ -50,15 +50,17 @@ A device in `[settings] web` shows every device on its web page whatever the mod
 
 `install` on each OS:
 
-- macOS: writes `~/Library/LaunchAgents/dev.takt.<id>.plist` and runs `launchctl bootstrap`.
+- macOS: writes one LaunchAgent for the jobs file, `~/Library/LaunchAgents/dev.takt-tick.<hash>.plist`, and runs `launchctl bootstrap`. The agent wakes at the slots of all the jobs and runs `takt tick`, which starts each job that is due. macOS shows one login item for the jobs file, not one for each job.
 - Linux: writes `~/.config/systemd/user/takt-<id>.{service,timer}`, then runs `daemon-reload` and `enable --now`.
 - Windows: writes the task XML to the state directory and runs `schtasks /Create /TN \takt\<id>`.
 
 Run `install` again after you edit the jobs file. It replaces each registration: launchd boots out the loaded copy first, and systemd restarts the timer. If launchd refuses to boot out a loaded job (a takt job or a `replaces` target), `install` stops before it moves or writes a plist. Each label is booted out once, also when two jobs replace the same label or a `replaces` names a job that `install` retires. On systemd, a restart runs a missed slot once (`Persistent=true`). If you removed or renamed a job, `install` first retires the takt job that the scheduler still has under the old id. `install` and `uninstall` only touch jobs installed from the same jobs file: a job that another jobs file installed (another `--spec`) is left alone. If this jobs file has a job with the same id, `install` refuses and changes nothing: rename the job, or uninstall it with the other file first. If you removed a job's schedule, `install` disables and removes its old systemd timer.
 
+On macOS, `install` leaves an agent alone when it is loaded and did not change. Then macOS shows no new "can run in the background" notice. `install` also boots out and deletes the agents per job (`dev.takt.<id>.plist`) of takt 0.2 and older.
+
 Before `install` and `uninstall` plan anything, takt reads the job list of the scheduler. It also finds a loaded takt job whose plist is gone, and it looks up each id that you give to `uninstall`. If it cannot read it (for example, no systemd user bus), the command prints the error, exits with 1 and changes nothing.
 
-`uninstall` stops only the jobs that the scheduler has registered, including a run that is in progress: launchd boots out the job, systemd stops the timer and the service, and Task Scheduler ends the task before it deletes it. If the scheduler refuses a stop, takt prints the error, exits with 1 and keeps the files of that job.
+`uninstall` stops only the jobs that the scheduler has registered, including a run that is in progress: systemd stops the timer and the service, and Task Scheduler ends the task before it deletes it. On macOS, `uninstall` removes the jobs from the agent, or the agent when no job is left. A run in progress finishes, because the tick started it in its own session. If the scheduler refuses a stop, takt prints the error, exits with 1 and keeps the files of that job.
 
 The scheduled command includes the `--spec` and `--state` paths that `install` used, as absolute paths. A job installed with `--state some/dir` keeps its records and locks there.
 

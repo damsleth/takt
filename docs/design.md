@@ -16,9 +16,9 @@ takt started from seven scheduling failures on one Mac in five days (2026-09-25 
 
 ## Shape
 
-One TOML file declares the jobs. The scheduler of the OS is the clock: launchd, systemd or Task Scheduler. Each scheduled entry runs `takt run <id>`, and the wrapper does the rest: locks, order, preflight, steps and the record.
+One TOML file declares the jobs. The scheduler of the OS is the clock: launchd, systemd or Task Scheduler. On systemd and Task Scheduler, each job is one entry that runs `takt run <id>`. On macOS, one agent for each jobs file runs `takt tick` at the slots of all its jobs. The tick starts `takt run <id>` for each job that is due, then exits. macOS shows each agent as a login item and notifies for each new one, so an agent for each job gave one row and one notice for each job. The wrapper does the rest: locks, order, preflight, steps and the record.
 
-takt has no daemon. A daemon can stop without notice, and that was one of the failures. launchd runs a missed calendar slot once after wake, which cron does not do.
+takt has no daemon. A daemon can stop without notice, and that was one of the failures. launchd runs a missed calendar slot once after wake, which cron does not do. It merges the missed fires into one, so the tick runs each job whose latest slot came after the previous tick (`<state>/tick/<id>`). `install` writes that time for a new job, so a slot before the install does not run. The tick passes over a job that is running, as launchd passes over a running agent.
 
 ## Locks
 
@@ -32,7 +32,7 @@ A process that the step starts keeps the lock only if it inherits the lock files
 
 On Windows the lock is `msvcrt.locking`, and it ends with the wrapper process. The wrapper runs in a job object that ends its steps when the wrapper exits or is killed, so a step never runs without its lock. Before the wrapper releases its locks, it ends the other processes in its job and waits for each one to exit, so a helper that a step left running cannot run without the lock either. If takt cannot create the job object, it does not run the job, and the record says why.
 
-Processes that a step leaves running end with the job on every scheduler: systemd stops the service's cgroup, launchd ends the job's process group, and on Windows the job object closes.
+Processes that a step leaves running end with the job on every scheduler: systemd stops the service's cgroup, and on Windows the job object closes. On macOS the tick starts each run in its own session, and the wrapper ends its process group before it releases its locks.
 
 ## Ordering
 
@@ -74,9 +74,10 @@ A job with `notify` sends a failure alert after `notify_after` bad runs in a row
 
 | Spec | launchd | systemd | Task Scheduler |
 |---|---|---|---|
-| `schedule` | `StartCalendarInterval`, one dict for each combination (`0 */2` gives 12 dicts). `* * * * *` gives `StartInterval 60`. | `OnCalendar` | `CalendarTrigger` with a `Repetition` for `*/n` minutes and hourly jobs, otherwise one trigger for each time. |
-| `catch_up = "run-once"` | built in | `Persistent=true` | `StartWhenAvailable` |
-| `run_at_load` | `RunAtLoad` | `OnActiveSec=5s` | `LogonTrigger` |
+| `schedule` | One agent for the jobs file. `StartCalendarInterval` has one dict for each combination of each job (`0 */2` gives 12 dicts), and each dict once. A `* * * * *` job gives `StartInterval 60`. | `OnCalendar` | `CalendarTrigger` with a `Repetition` for `*/n` minutes and hourly jobs, otherwise one trigger for each time. |
+| `catch_up = "run-once"` | built in, and the tick runs the latest slot once | `Persistent=true` | `StartWhenAvailable` |
+| `run_at_load` | `RunAtLoad`. The tick runs these jobs on the first run after a load (`runs = 1` in `launchctl print`). | `OnActiveSec=5s` | `LogonTrigger` |
+| disable | `<state>/disabled/<id>`, which the tick reads | `systemctl --user disable` | `/DISABLE` |
 | overlap | the wrapper locks | the wrapper locks | the wrapper locks, and `MultipleInstancesPolicy IgnoreNew` |
 | `PATH` | `EnvironmentVariables` | `Environment=PATH=` | inherited |
 
@@ -86,14 +87,15 @@ A job with `notify` sends a failure alert after `notify_after` bad runs in a row
 
 macOS (Python 3.14), Ubuntu 24.04 aarch64 (Python 3.12, systemd user instance with lingering), Windows 11 (OpenSSH into PowerShell 7.4, Python 3.11).
 
-- **Self-test**: 392 checks pass on macOS. A copy run on Linux passes 386 of 387: the one failure, a `push` check of the takt-net settings, fails in the same way on `main` when run from a copy outside the install. Windows has not run this version (an earlier version passed 175 of 181 there). The copies skip the checks of `examples/`. Windows skips the checks that need `chmod 000`, a shell script, or inherited lock files, and runs a job-object check of its own.
-- **Mutation tests**: 112 breaks of the logic, each made on a copy. 9 are for the fixes of a codex review of the watch branch: the notify lock that ran the Windows leftover cleanup, an unbounded read after a timeout, a failure alert lost when the next run was ok, a recovery count read after it was reset, a flap digest inside the cooldown, a flap count without the moves that started it, an http URL with no host, `deliver` that raised on a bad URL, and `nan` taken as a number. 13 are for watches and notifications: new items never pending, no cooldown, the told value not moved, a broken read accepted, a timeout that ends only the shell, an alert for each bad run, no recovery notice, a failed delivery taken as sent, no flap collapse, a threshold that never re-arms, a skipped job not counted as bad, `notify_after` ignored, and state that is never saved. The other 90: 16, 12, 13, 8, 10, 7, 5, 4, 2 and 3 for the fixes of ten external reviews, and 9 for ordering, systemd install and uninstall, Task Scheduler XML, ssh arguments and scheduler state. The self-test fails on all 90. The two job-object breaks ran on Windows. 2 breaks of `init` and 9 earlier breaks of the core (locks, `after`, status, preflight, catch-up) failed it in earlier versions.
+- **Self-test**: 450 checks pass on macOS. A copy run on Linux passes 386 of 387: the one failure, a `push` check of the takt-net settings, fails in the same way on `main` when run from a copy outside the install. Windows has not run this version (an earlier version passed 175 of 181 there). The copies skip the checks of `examples/`. Windows skips the checks that need `chmod 000`, a shell script, or inherited lock files, and runs a job-object check of its own.
+- **Mutation tests**: 119 breaks of the logic, each made on a copy. 7 are for the one agent on macOS: no end of the process group, no slot compare in the tick, an unchanged agent reloaded, a disabled job run, slots merged with duplicates, any service name taken as the agent's load, and an expired start request run. 9 are for the fixes of a codex review of the watch branch: the notify lock that ran the Windows leftover cleanup, an unbounded read after a timeout, a failure alert lost when the next run was ok, a recovery count read after it was reset, a flap digest inside the cooldown, a flap count without the moves that started it, an http URL with no host, `deliver` that raised on a bad URL, and `nan` taken as a number. 13 are for watches and notifications: new items never pending, no cooldown, the told value not moved, a broken read accepted, a timeout that ends only the shell, an alert for each bad run, no recovery notice, a failed delivery taken as sent, no flap collapse, a threshold that never re-arms, a skipped job not counted as bad, `notify_after` ignored, and state that is never saved. The other 90: 16, 12, 13, 8, 10, 7, 5, 4, 2 and 3 for the fixes of ten external reviews, and 9 for ordering, systemd install and uninstall, Task Scheduler XML, ssh arguments and scheduler state. The self-test fails on all 90. The two job-object breaks ran on Windows. 2 breaks of `init` and 9 earlier breaks of the core (locks, `after`, status, preflight, catch-up) failed it in earlier versions.
 - **Leftover processes on Windows**: a step started a background helper and returned while another job waited for the same lock. The helper's last write came 0.054 s before the waiting job started, and no helper was left running.
 - **Task Scheduler trigger limit**: a task with 48 triggers registered on Windows 11, and one with 49 was refused ("The task XML contains too many nodes of the same type").
 - **`takt start` off its slot**: a `catch_up = "skip"` job started at another time ran and recorded the trigger `start` on launchd, systemd and Task Scheduler. On Linux, removing its schedule and reinstalling retired the timer.
 - **Manual-only job on Linux**: a job with no schedule installed as a systemd service with no timer, ran from `takt start`, and uninstalled.
-- **Uninstall of a running job**: a job that was running at uninstall was gone afterwards on launchd, systemd and Task Scheduler (1 process before, 0 after). On Linux with no user bus, `uninstall` refused, exited with 1 and kept the unit files.
+- **Uninstall of a running job**: a job that was running at uninstall was gone afterwards on systemd, Task Scheduler and launchd with an agent per job (1 process before, 0 after). Under the tick agent, the run finishes. On Linux with no user bus, `uninstall` refused, exited with 1 and kept the unit files.
 - **Reinstall**: on macOS, a throwaway job installed twice with a custom state directory loaded, ran from `launchctl kickstart` with its record in that directory, and uninstalled. On Linux, a second install restarted the timer.
+- **One agent on macOS**: a throwaway jobs file with 3 jobs installed as one agent. The `run_at_load` job ran 1 s after the bootstrap. The `*/1` job ran 2 s after the next minute, and the `sleep` that its step left in the background was gone after the run. `takt start` ran the manual job with the trigger `start`. `uninstall` removed the agent and the tick files.
 - **Locks**: two real processes in the same minute with a shared lock never overlap, and the second waits and succeeds. The same pair without the lock overlaps, so the test can see the failure. This passes on all three OSes.
 - **Live runs on Linux and Windows**: a probe job installed, fired at its slot from systemd and from Task Scheduler, was disabled, enabled, fired again at the next slot, was started by hand and was uninstalled. `status -A` over three hosts took 3.6 seconds.
 - **Real data on macOS**: `import-plist` read the real token-refresh plist, and `import-cron` read 12 crontab jobs. The rendered plists put every slot at minute 0.

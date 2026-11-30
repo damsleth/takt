@@ -35,6 +35,7 @@ import plistlib
 import re
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -61,6 +62,7 @@ __version__ = "0.2.0"
 HERE = Path(__file__).resolve().parent
 CONFIG = Path(os.environ.get("TAKT_CONFIG") or Path.home() / ".config/takt")
 PREFIX = "dev.takt"
+TICK = f"{PREFIX}-tick"  # launchd: one agent per jobs file runs `takt tick` for all of its jobs
 DEFAULT_PATH = "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 SKIP_AFTER = 300  # catch_up="skip": a scheduled start later than this past its slot is dropped
 RANGES = [(0, 59), (0, 23), (1, 31), (1, 12), (0, 6)]
@@ -988,7 +990,21 @@ def end_job_leftovers(_locks=None):
                     k32.CloseHandle(wintypes.HANDLE(h))
 
 
-BEFORE_UNLOCK = [end_job_leftovers]  # run while the locks are still held
+def end_group_leftovers(_locks=None):
+    """POSIX, a run that `takt tick` started: the wrapper leads its own session, so launchd no longer
+    ends what its steps left running. End them before the locks go, as launchd did."""
+    if os.getsid(0) != os.getpid() or threading.current_thread() is not threading.main_thread():
+        return
+    old = signal.signal(signal.SIGTERM, signal.SIG_IGN)  # the group includes this wrapper
+    try:
+        os.killpg(os.getpid(), signal.SIGTERM)
+    except OSError:
+        pass
+    finally:
+        signal.signal(signal.SIGTERM, old)
+
+
+BEFORE_UNLOCK = [end_job_leftovers]  # run while the locks are still held; `run` adds end_group_leftovers under the tick
 
 
 def pulled_for(state: Path, jid, slot):
@@ -1154,27 +1170,119 @@ def windows_only(job, backend):
         raise ValueError(f"job {job['id']}: on_event is Windows-only; {backend} has no event triggers")
 
 
-def render_launchd(job, ctx) -> bytes:
-    windows_only(job, "launchd")
-    d = {"Label": f"{PREFIX}.{job['id']}", "ProgramArguments": wrapper_argv(ctx, job["id"]),
-         "EnvironmentVariables": {"PATH": ctx["path"]},
-         "StandardOutPath": f"{ctx['state']}/log/{job['id']}.log",
-         "StandardErrorPath": f"{ctx['state']}/log/{job['id']}.log", "ProcessType": "Background"}
-    if job["bundle"]:
-        d["AssociatedBundleIdentifiers"] = [job["bundle"]]
-    if job["schedule"]:
-        kind, v = launchd_schedule(parse_cron(job["schedule"]))
-        if kind == "interval":
-            d["StartInterval"] = v
-        else:
-            d["StartCalendarInterval"] = v[0] if len(v) == 1 else v
-    if job["run_at_load"]:
+def tick_label(spec_path):
+    """The one LaunchAgent of a jobs file. macOS lists every LaunchAgent as its own login item and
+    notifies for each, so an agent per job made a row and a notification per job."""
+    return f"{TICK}.{hashlib.sha256(os.path.normcase(os.path.normpath(str(spec_path))).encode()).hexdigest()[:8]}"
+
+
+def render_tick(jobs, ctx) -> bytes:
+    """The jobs' calendar slots merged into one agent: it wakes only at real slots, and launchd
+    still fires a missed slot once after wake. `takt tick` then starts the jobs that are due."""
+    cal, seen, every_minute = [], set(), False
+    for j in jobs:
+        windows_only(j, "launchd")
+        if not j["schedule"]:
+            continue
+        kind, v = launchd_schedule(parse_cron(j["schedule"]))
+        every_minute |= kind == "interval"
+        for x in v if kind == "cal" else []:
+            if (k := tuple(sorted(x.items()))) not in seen:
+                seen.add(k)
+                cal.append(x)
+    log = f"{ctx['state']}/log/{tick_label(ctx['spec'])}.log"  # dots: no job id can share it
+    d = {"Label": tick_label(ctx["spec"]),
+         "ProgramArguments": [ctx["python"], ctx["script"], "tick", "--spec", ctx["spec"], "--state", ctx["state"],
+                              "--", *(j["id"] for j in jobs)],
+         "EnvironmentVariables": {"PATH": ctx["path"]}, "StandardOutPath": log, "StandardErrorPath": log,
+         "ProcessType": "Background"}
+    if bundles := sorted({j["bundle"] for j in jobs if j["bundle"]}):
+        d["AssociatedBundleIdentifiers"] = bundles
+    if every_minute:  # every minute is a slot: the calendar adds nothing
+        d["StartInterval"] = 60
+    elif cal:
+        d["StartCalendarInterval"] = cal
+    if any(j["run_at_load"] for j in jobs):
         d["RunAtLoad"] = True
     return plistlib.dumps(d, sort_keys=False)
 
 
+def tick_registry(agents_dir: Path):
+    """{job id: (plist, label, spec, state)} from the tick agents in agents_dir."""
+    out = {}
+    for p in sorted(agents_dir.glob(f"{TICK}.*.plist")):
+        try:
+            d = plistlib.loads(p.read_bytes())
+            args = [str(x) for x in d["ProgramArguments"]]
+            spec, state, ids = args[args.index("--spec") + 1], args[args.index("--state") + 1], args[args.index("--") + 1:]
+        except (OSError, ValueError, KeyError, IndexError):  # InvalidFileException is a ValueError
+            continue
+        for jid in ids:
+            out[jid] = (p, d.get("Label", p.stem), spec, state)
+    return out
+
+
+def tick_due(spec, ids, state: Path, now, at_load=False):
+    """The jobs a tick starts: a slot passed since the last tick looked (`tick/<id>`, which install
+    seeds), a `takt start` request, or run_at_load when launchd loaded the agent. launchd merges
+    missed fires into one, so only the latest slot counts, as with an agent per job. A disabled or
+    running job is passed over, as launchd passed over a booted-out or running agent."""
+    due = []
+    (state / "tick").mkdir(parents=True, exist_ok=True)
+    for jid in ids:
+        j = spec.get(jid)
+        if j is None:
+            continue
+        f = state / "tick" / jid
+        try:
+            seen = datetime.fromisoformat(f.read_text().strip())
+        except (OSError, ValueError):
+            seen = None  # no baseline: no past slot is due
+        f.write_text(now.isoformat())
+        req = state / "start" / jid
+        try:
+            asked = time.time() - float(req.read_text()) <= START_TTL
+        except OSError:
+            asked = False
+        except ValueError:
+            asked = None
+        if asked is False and req.exists() or asked is None:  # an old or broken request is dropped, as take_start does
+            req.unlink(missing_ok=True)
+        if asked:
+            due.append(jid)
+        elif (state / "disabled" / jid).exists() or job_running(state, jid):
+            continue
+        elif (at_load and j["run_at_load"]) or (j["schedule"] and seen and slot_of(j, now) > seen):
+            due.append(jid)
+    return due
+
+
+def tick_at_load(spec_path, env=os.environ, run=subprocess.run):
+    """launchd's first run of this agent since it was loaded: RunAtLoad started it. Only under the
+    agent itself: a `takt tick` from a terminal inherits the terminal's XPC_SERVICE_NAME."""
+    label = env.get("XPC_SERVICE_NAME")
+    if label != tick_label(spec_path):
+        return False
+    try:
+        out = run(["launchctl", "print", f"gui/{_uid()}/{label}"], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return False
+    m = re.search(r"^\s*runs = (\d+)", out, re.M)
+    return bool(m) and m.group(1) == "1"
+
+
+def spawn_run(jid, spec_path, state: Path):
+    """A scheduled run in its own session: launchd ends the tick's process group when the tick exits,
+    and a long run must not hold the tick, or launchd drops the slots that come meanwhile."""
+    (state / "log").mkdir(parents=True, exist_ok=True)
+    with open(state / "log" / f"{jid}.log", "ab") as log:
+        subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "run", jid, "--spec", str(spec_path),
+                          "--state", str(state), "--scheduled"], stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                         start_new_session=True, env={**os.environ, "TAKT_TICK": "1"})
+
+
 def parse_launchd(data: bytes) -> dict:
-    """A plist -> job dict. Reads both foreign plists and ones render_launchd wrote."""
+    """A plist -> job dict. Reads foreign plists (import-plist)."""
     p = plistlib.loads(data)
     label = p["Label"]
     pa = p.get("ProgramArguments") or ["/bin/sh", "-c", p.get("Program", "")]
@@ -1340,8 +1448,8 @@ def stage(spec, ctx, out: Path, backends):
                 print(f"skip {b}/{j['id']}: on_event is Windows-only", file=sys.stderr)
                 continue
             if b == "launchd":
-                files = {f"{PREFIX}.{j['id']}.plist": render_launchd(j, ctx)}
-            elif b == "systemd":
+                continue  # one agent for the whole file, below
+            if b == "systemd":
                 svc, tmr = render_systemd(j, ctx)
                 files = {f"takt-{j['id']}.service": svc, **({f"takt-{j['id']}.timer": tmr} if tmr else {})}
             else:
@@ -1349,6 +1457,9 @@ def stage(spec, ctx, out: Path, backends):
             for name, body in files.items():
                 (d / name).write_bytes(body if isinstance(body, bytes) else body.encode())
                 made.append(d / name)
+        if b == "launchd" and (jobs := [j for j in spec.values() if not j.get("on_event")]):
+            (d / f"{tick_label(ctx['spec'])}.plist").write_bytes(render_tick(jobs, ctx))
+            made.append(d / f"{tick_label(ctx['spec'])}.plist")
     return made
 
 
@@ -1523,16 +1634,11 @@ def plan_install(spec, ctx, agents_dir: Path, crontab_text: str, be="launchd", l
     if cron_changed:
         acts.append(("write", Path(ctx["state"]) / "crontab.bak", crontab_text.encode()))
         acts.append(("run", ["crontab", "-"], ("\n".join(new_cron) + "\n").encode()))
+    if be == "launchd":
+        return acts + plan_tick(spec, ctx, agents_dir, loaded, booted)
     for j in spec.values():
         jid = j["id"]
-        if be == "launchd":
-            p, label = agents_dir / f"{PREFIX}.{jid}.plist", f"gui/{uid}/{PREFIX}.{jid}"
-            if (loaded is None or f"{PREFIX}.{jid}" in loaded) and f"{PREFIX}.{jid}" not in booted:  # a reinstall
-                acts.append(("run" if loaded is not None else "try", ["launchctl", "bootout", label], None))
-            acts.append(("write", p, render_launchd(j, ctx)))
-            acts.append(("run", ["launchctl", "enable", label], None))  # clears a `takt disable`
-            acts.append(("run", ["launchctl", "bootstrap", f"gui/{uid}", str(p)], None))
-        elif be == "systemd":
+        if be == "systemd":
             svc, tmr = render_systemd(j, ctx)
             acts.append(("write", agents_dir / f"takt-{jid}.service", svc.encode()))
             if tmr:
@@ -1554,6 +1660,37 @@ def plan_install(spec, ctx, agents_dir: Path, crontab_text: str, be="launchd", l
     return acts
 
 
+def plan_tick(spec, ctx, agents_dir: Path, loaded, booted):
+    """launchd: retire the agents per job of takt 0.2 and older, then install the one tick agent of
+    this jobs file. An unchanged agent that is loaded stays as it is: no bootout, no reload, and
+    no new "can run in the background" notice from macOS."""
+    acts, uid, st = [], _uid(), Path(ctx["state"])
+    for jid in spec:
+        old = f"{PREFIX}.{jid}"
+        if old not in booted and (old in loaded if loaded is not None else (agents_dir / f"{old}.plist").exists()):
+            acts.append(("run" if loaded is not None else "try", ["launchctl", "bootout", f"gui/{uid}/{old}"], None))
+        if (agents_dir / f"{old}.plist").exists():
+            acts.append(("rm", agents_dir / f"{old}.plist", None))
+    label = tick_label(ctx["spec"])
+    p = agents_dir / f"{label}.plist"
+    body = render_tick(list(spec.values()), ctx) if spec else None
+    same = loaded is not None and label in loaded and body is not None and p.exists() and p.read_bytes() == body
+    if not same and (label in loaded if loaded is not None else p.exists()):
+        acts.append(("run" if loaded is not None else "try", ["launchctl", "bootout", f"gui/{uid}/{label}"], None))
+    for jid in spec:
+        if (st / "disabled" / jid).exists():  # a reinstall clears `takt disable`
+            acts.append(("rm", st / "disabled" / jid, None))
+        if not (st / "tick" / jid).exists():  # the tick's baseline: slots before the install are not due
+            acts.append(("write", st / "tick" / jid, datetime.now().isoformat().encode()))
+    if body is not None and not same:
+        acts.append(("write", p, body))
+        acts.append(("run", ["launchctl", "enable", f"gui/{uid}/{label}"], None))
+        acts.append(("run", ["launchctl", "bootstrap", f"gui/{uid}", str(p)], None))
+    elif body is None and p.exists():
+        acts.append(("rm", p, None))
+    return acts
+
+
 def read_crontab(spec, run=subprocess.run):
     """The crontab, read only when a job has `replaces = ["cron:..."]`."""
     if not any(r.startswith("cron:") for j in spec.values() for r in j["replaces"]):
@@ -1567,8 +1704,8 @@ def read_crontab(spec, run=subprocess.run):
 def installed_ids(be, agents_dir: Path, text=None):
     """Every job takt has registered here, from the scheduler's files (launchd, systemd) or
     its task list (schtasks), whether or not the spec still names it."""
-    if be == "launchd":  # plists on disk, plus loaded labels whose plist is gone
-        ids = {p.name[len(PREFIX) + 1:-6] for p in agents_dir.glob(f"{PREFIX}.*.plist")}
+    if be == "launchd":  # tick agents, plus the plists and loaded labels of the agents per job of takt 0.2
+        ids = {p.name[len(PREFIX) + 1:-6] for p in agents_dir.glob(f"{PREFIX}.*.plist")} | set(tick_registry(agents_dir))
         labels = (line.split("\t")[-1] for line in (text or "").splitlines())
         return sorted(ids | {lb[len(PREFIX) + 1:] for lb in labels if lb.startswith(PREFIX + ".")})
     if be == "systemd":
@@ -1578,16 +1715,22 @@ def installed_ids(be, agents_dir: Path, text=None):
     return sorted(n for n in (line.strip().partition("|")[0] for line in text.splitlines()) if n)
 
 
-def plan_uninstall(ids, agents_dir: Path, be, nat):
+def plan_uninstall(ids, agents_dir: Path, be, nat, loaded=None, agent=True):
     """Stop and remove what install registered. Only a job the scheduler has is stopped, so a
     refusal from the scheduler is a real error, and the plan stops before deleting its files.
-    `nat` is parse_native() output. ponytail: does not un-retire `replaces`; the retired
-    plist and crontab.bak are kept under state for doing that by hand."""
-    acts = []
+    `nat` is parse_native() output, `loaded` the loaded launchd labels (None: not known).
+    agent=False leaves the tick agents to the install that follows. ponytail: does not un-retire
+    `replaces`; the retired plist and crontab.bak are kept under state for doing that by hand.
+    A run in progress under a tick agent finishes: it is not part of the agent."""
+    acts, tail = [], []
+    reg = tick_registry(agents_dir) if be == "launchd" else {}
     for jid in ids:
-        inst, loaded = nat.get(jid, (False, False))
-        if be == "launchd":
-            if loaded:
+        inst, on = nat.get(jid, (False, False))
+        if jid in reg:
+            st = Path(reg[jid][3])
+            tail += [("rm", st / sub / jid, None) for sub in ("disabled", "tick") if (st / sub / jid).exists()]
+        elif be == "launchd":
+            if on:
                 acts.append(("run", ["launchctl", "bootout", f"gui/{_uid()}/{PREFIX}.{jid}"], None))
             acts.append(("rm", agents_dir / f"{PREFIX}.{jid}.plist", None))
         elif be == "systemd":
@@ -1601,9 +1744,22 @@ def plan_uninstall(ids, agents_dir: Path, be, nat):
                 acts.append(("run", ["schtasks", "/End", "/TN", task_name(jid)], None))
                 acts.append(("run", ["schtasks", "/Delete", "/TN", task_name(jid), "/F"], None))
             acts.append(("rm", agents_dir / f"takt-{jid}.xml", None))
+    for p in sorted({reg[j][0] for j in ids if j in reg}) if agent else []:  # drop the ids from their agent
+        d = plistlib.loads(p.read_bytes())
+        args, label = list(d["ProgramArguments"]), d["Label"]
+        keep = [i for i in args[args.index("--") + 1:] if i not in ids]
+        if label in loaded if loaded is not None else True:
+            acts.append(("run" if loaded is not None else "try", ["launchctl", "bootout", f"gui/{_uid()}/{label}"], None))
+        if keep:
+            d["ProgramArguments"] = args[:args.index("--") + 1] + keep
+            acts += [("write", p, plistlib.dumps(d, sort_keys=False)),
+                     ("run", ["launchctl", "enable", f"gui/{_uid()}/{label}"], None),
+                     ("run", ["launchctl", "bootstrap", f"gui/{_uid()}", str(p)], None)]
+        else:
+            acts.append(("rm", p, None))
     if be == "systemd" and ids:
         acts.append(("run", ["systemctl", "--user", "daemon-reload"], None))
-    return acts
+    return acts + tail
 
 
 def installed_from(be, agents_dir: Path, jid, spec_path):
@@ -1620,6 +1776,8 @@ def same_path(a, b):
 def installed_spec(be, agents_dir: Path, jid):
     """The --spec value in the installed unit of `jid` (plist ProgramArguments, systemd ExecStart,
     task XML Arguments), parsed rather than searched, or None."""
+    if be == "launchd" and (r := tick_registry(agents_dir).get(jid)):
+        return r[2]
     f = agents_dir / {"launchd": f"{PREFIX}.{jid}.plist", "systemd": f"takt-{jid}.service"}.get(be, f"takt-{jid}.xml")
     try:
         raw = f.read_bytes()
@@ -1656,11 +1814,11 @@ def plan_admin(cmd, spec, be, agents_dir: Path, known, nat, ids=None, ctx=None, 
         stale = [i for i in owned if i not in spec]
         if loaded is not None:  # retired below: a `replaces` naming one of them must not boot it out again
             loaded = loaded - {f"{PREFIX}.{i}" for i in stale}
-        return (plan_uninstall(stale, agents_dir, be, nat)
+        return (plan_uninstall(stale, agents_dir, be, nat, loaded, agent=False)  # plan_install rewrites the agent
                 + plan_install(spec, ctx, agents_dir, crontab, be, loaded)
                 + (plan_web(be, ctx, agents_dir, web or None, loaded) if web is not None else []))
     targets = list(ids) if ids else sorted({i for i in spec if i not in foreign} | set(owned))
-    return (plan_uninstall(targets, agents_dir, be, nat)
+    return (plan_uninstall(targets, agents_dir, be, nat, loaded)
             + (plan_web(be, ctx, agents_dir, None, loaded) if web is not None and not ids else []))
 
 
@@ -1704,6 +1862,10 @@ def apply_plan(acts, runner):
 def admin_argv(be, verb, jid, agents_dir: Path):
     """start (now, through the scheduler), enable, disable -> the native commands."""
     label, unit, tn, dom = f"{PREFIX}.{jid}", f"takt-{jid}", task_name(jid), f"gui/{_uid()}"
+    if be == "launchd" and (r := tick_registry(agents_dir).get(jid)):  # one agent runs every job: a file turns one off
+        off = Path(r[3]) / "disabled" / jid
+        return {"start": [["launchctl", "kickstart", f"{dom}/{r[1]}"]], "enable": [["rm", "-f", str(off)]],
+                "disable": [["mkdir", "-p", str(off.parent)], ["touch", str(off)]]}[verb]
     return {
         ("launchd", "start"): [["launchctl", "kickstart", f"{dom}/{label}"]],
         ("launchd", "enable"): [["launchctl", "enable", f"{dom}/{label}"],
@@ -1734,8 +1896,12 @@ def parse_native(be, text, ids, agents_dir: Path):
     out = {}
     if be == "launchd":
         loaded = {line.split("\t")[-1] for line in text.splitlines()}
+        reg = tick_registry(agents_dir)
         for j in ids:
-            out[j] = ((agents_dir / f"{PREFIX}.{j}.plist").exists(), f"{PREFIX}.{j}" in loaded)
+            if j in reg:
+                out[j] = (True, reg[j][1] in loaded and not (Path(reg[j][3]) / "disabled" / j).exists())
+            else:  # an agent per job (takt 0.2 and older), until install retires it
+                out[j] = ((agents_dir / f"{PREFIX}.{j}.plist").exists(), f"{PREFIX}.{j}" in loaded)
     elif be == "systemd":
         for block in text.strip().split("\n\n"):
             kv = dict(x.split("=", 1) for x in block.splitlines() if "=" in x)
@@ -2882,6 +3048,8 @@ def build_parser():
             p.add_argument("--spec", default=str(CONFIG / "jobs.toml"))
         p.add_argument("--state", help="state dir (default ~/.local/state/takt or $TAKT_STATE)")
         return p
+    tk = common(sub.add_parser("tick", help="launchd runs this: start the jobs that are due"))
+    tk.add_argument("ids", nargs="*")
     r = common(sub.add_parser("run", help="run one job through the wrapper"))
     r.add_argument("id")
     r.add_argument("--scheduled", action="store_true", help="started by the scheduler (enables dedup/skip)")
@@ -2970,11 +3138,20 @@ def main(argv=None):
         return 0 if all(r == "ok" for r in res.values()) else 1
     if a.cmd == "web":
         return web_main(a)
+    if a.cmd == "tick":
+        spec, state = load_spec(a.spec), state_dir(a)
+        at_load = any(spec[i]["run_at_load"] for i in a.ids if i in spec) and tick_at_load(a.spec)
+        for jid in tick_due(spec, a.ids, state, datetime.now(), at_load):
+            spawn_run(jid, a.spec, state)
+            print(f"{datetime.now():%F %T} started {jid}", flush=True)
+        return 0
     if a.cmd == "run":
         spec = load_spec(a.spec)
         if a.id not in spec:
             sys.exit(f"unknown job {a.id!r}; have: {', '.join(spec)}")
         now = datetime.fromisoformat(a.now) if a.now else None
+        if os.environ.pop("TAKT_TICK", None) and fcntl:  # popped: a step's own `takt run` is not the tick's
+            BEFORE_UNLOCK.append(end_group_leftovers)
         if CONTAIN and not a.dry_run and (err := end_steps_with_wrapper()):
             # without the job object, /End or a killed wrapper would leave steps running unlocked
             note = f"not run: cannot put the steps in a Windows job object ({err})"
@@ -3128,6 +3305,7 @@ def self_check():
         check_import(ok, tmp)
         check_install(ok, tmp)
         check_admin(ok, tmp)
+        check_tick(ok, tmp)
         check_review(ok, tmp)
         check_review2(ok, tmp)
         check_review3(ok, tmp)
@@ -3194,20 +3372,20 @@ def check_cron(ok):
 def check_render(ok):
     c = CTX
     yaams = mkjob("yaams-ingest", schedule="0 */2 * * *", lock=["owa-edge"], after=["owa-reseed"])
-    p = plistlib.loads(render_launchd(yaams, c))
+    p = plistlib.loads(render_tick([yaams], c))
     cal = p["StartCalendarInterval"]
     ok(len(cal) == 12 and cal[0] == {"Hour": 0, "Minute": 0} and cal[-1] == {"Hour": 22, "Minute": 0},
        "launchd 0 */2 -> 12 dicts")
-    ok(p["ProgramArguments"] == ["/usr/bin/python3", "/opt/takt/takt.py", "run", "yaams-ingest",
-                                 "--spec", "/opt/takt/jobs.toml", "--state", "/var/takt", "--scheduled"], "launchd runs through the wrapper, state dir pinned")
-    ok(p["EnvironmentVariables"] == {"PATH": "/usr/local/bin:/usr/bin"} and p["Label"] == f"{PREFIX}.yaams-ingest",
+    ok(p["ProgramArguments"] == ["/usr/bin/python3", "/opt/takt/takt.py", "tick", "--spec", "/opt/takt/jobs.toml",
+                                 "--state", "/var/takt", "--", "yaams-ingest"], "launchd runs the tick for the file's jobs, state dir pinned")
+    ok(p["EnvironmentVariables"] == {"PATH": "/usr/local/bin:/usr/bin"} and p["Label"] == tick_label("/opt/takt/jobs.toml"),
        "launchd captures PATH and label")
-    q = plistlib.loads(render_launchd(mkjob("q", schedule="*/15 * * * *"), c))
-    ok(q["StartCalendarInterval"] == [{"Minute": m} for m in (0, 15, 30, 45)], "launchd */15 -> 4 dicts")
-    m = plistlib.loads(render_launchd(mkjob("m", schedule="* * * * *"), c))
-    ok(m["StartInterval"] == 60 and "StartCalendarInterval" not in m, "launchd every minute -> StartInterval 60")
-    h = plistlib.loads(render_launchd(mkjob("h", schedule="0 * * * *", run_at_load=True), c))
-    ok(h["StartCalendarInterval"] == {"Minute": 0} and h["RunAtLoad"] is True, "launchd hourly + RunAtLoad")
+    q = plistlib.loads(render_tick([mkjob("q", schedule="*/15 * * * *"), mkjob("h", schedule="0 * * * *", run_at_load=True)], c))
+    ok(q["StartCalendarInterval"] == [{"Minute": m} for m in (0, 15, 30, 45)] and q["RunAtLoad"] is True,
+       "launchd: one agent for two jobs, their slots merged once each, RunAtLoad when a job has run_at_load")
+    m = plistlib.loads(render_tick([mkjob("m", schedule="* * * * *"), mkjob("q", schedule="*/15 * * * *")], c))
+    ok(m["StartInterval"] == 60 and "StartCalendarInterval" not in m and "RunAtLoad" not in m,
+       "launchd: an every-minute job makes the agent StartInterval 60")
 
     svc, tmr = render_systemd(yaams, c)
     ok(svc == ("[Unit]\nDescription=takt job yaams-ingest\n\n[Service]\nType=oneshot\n"
@@ -3257,10 +3435,10 @@ def check_render(ok):
        and j["bundle"] == "com.damsleth.owa-piggy.scheduled"
        and j["steps"][0]["command"][0].endswith("owa-piggy-reseed")
        and j["steps"][0]["stderr"] == "/Users/x/.config/owa-piggy/refresh.log", "real owa-piggy plist -> spec")
-    back = plistlib.loads(render_launchd(normalize(j["id"], {**j, "command": j["steps"][0]["command"]}), c))
-    ok(back["StartCalendarInterval"] == {"Minute": 0} and back["RunAtLoad"] and
+    back = plistlib.loads(render_tick([normalize(j["id"], {**j, "command": j["steps"][0]["command"]})], c))
+    ok(back["StartCalendarInterval"] == [{"Minute": 0}] and back["RunAtLoad"] and
        back["AssociatedBundleIdentifiers"] == ["com.damsleth.owa-piggy.scheduled"], "spec -> plist keeps schedule")
-    ok(parse_launchd(render_launchd(yaams, c))["schedule"] == "0 */2 * * *", "rendered plist -> spec round trip")
+    ok(parse_launchd(render_tick([yaams], c))["schedule"] == "0 */2 * * *", "rendered plist -> spec round trip")
     rt = tomllib.loads(toml_job(yaams))["job"]["yaams-ingest"]
     ok(normalize("yaams-ingest", rt) == yaams, "toml emit -> load round trip")
 
@@ -3504,9 +3682,9 @@ def check_install(ok, tmp):
     ok(acts[0][0] == "mkdir" and list((d / "agents").iterdir()) == [old] and old.read_text() == "old", "install: planning writes nothing")
     calls = []
     apply_plan(acts, lambda a, i: calls.append((a, i)))
-    ok((d / "agents" / f"{PREFIX}.new.plist").exists() and not old.exists() and (d / "st/retired/com.example.old.plist").exists(),
-       "install: writes new plist, retires the old one aside (not deleted)")
-    ok((d / "st/log").is_dir() and [c[0][:2] for c in calls] == [["launchctl", "bootout"], ["crontab", "-"], ["launchctl", "bootout"], ["launchctl", "enable"], ["launchctl", "bootstrap"]],
+    ok((d / "agents" / f"{tick_label(CTX['spec'])}.plist").exists() and not old.exists() and (d / "st/retired/com.example.old.plist").exists(),
+       "install: writes the tick agent, retires the old one aside (not deleted)")
+    ok((d / "st/log").is_dir() and [c[0][:2] for c in calls] == [["launchctl", "bootout"], ["crontab", "-"], ["launchctl", "enable"], ["launchctl", "bootstrap"]],
        "install: retire old launchd job and cron line before bootstrapping the new one")
     newcron = calls[1][1].decode()
     ok(calls[1][0] == ["crontab", "-"] and "#takt-migrated# 0 */2 * * * /b/yaams ingest --json" in newcron
@@ -3534,6 +3712,19 @@ def check_admin(ok, tmp):
     (tmp / "la" / f"{PREFIX}.a.plist").write_text("x")
     ok(parse_native("launchd", f"PID\tStatus\tLabel\n-\t0\t{PREFIX}.a\n", ["a", "b"], tmp / "la")
        == {"a": (True, True), "b": (False, False)}, "native: launchctl list plus plist on disk")
+    tl, ts = tmp / "la-tick", tmp / "tick-st"
+    tl.mkdir()
+    (tl / f"{tick_label(CTX['spec'])}.plist").write_bytes(render_tick([mkjob("t", schedule="0 * * * *"), mkjob("u")],
+                                                                      {**CTX, "state": str(ts)}))
+    off = ts / "disabled" / "t"
+    ok(admin_argv("launchd", "disable", "t", tl)[-1] == ["touch", str(off)] and admin_argv("launchd", "enable", "t", tl) == [["rm", "-f", str(off)]]
+       and admin_argv("launchd", "start", "t", tl) == [["launchctl", "kickstart", f"gui/{_uid()}/{tick_label(CTX['spec'])}"]],
+       "admin: under the tick agent, start kicks the agent, and disable/enable is a file per job")
+    off.parent.mkdir(parents=True)
+    off.touch()
+    ok(parse_native("launchd", f"-\t0\t{tick_label(CTX['spec'])}\n", ["t", "u", "v"], tl)
+       == {"t": (True, False), "u": (True, True), "v": (False, False)}, "native: a tick job is on while its agent is loaded and no file disables it")
+    ok(parse_native("launchd", "", ["u"], tl) == {"u": (True, False)}, "native: a tick job is off while its agent is not loaded")
     spec = {"a": mkjob("a", schedule="*/5 * * * *"), "b": mkjob("b", schedule="*/5 * * * *")}
     rows = status_rows(spec, tmp / "nost", {"a": (True, True), "b": (True, False)}, now=datetime(2026, 10, 2, 14, 3, 10))
     ok([(r["sched"], r["next"], r["status"]) for r in rows] == [("on", "2026-10-02T14:05", "never"), ("off", None, "never")],
@@ -3604,6 +3795,56 @@ def check_admin(ok, tmp):
         ok(True, "")
 
 
+def check_tick(ok, tmp):
+    """launchd: `takt tick` picks the due jobs of its agent, and the runs it starts end their leftovers."""
+    st = tmp / "tick"
+    spec = {"h": mkjob("h", schedule="0 * * * *"), "d": mkjob("d", schedule="0 3 * * *"),
+            "l": mkjob("l", run_at_load=True), "x": mkjob("x", schedule="0 * * * *")}
+    ids = ["h", "d", "l", "x", "gone"]
+    t = datetime(2026, 10, 2, 13, 0, 0, 200000)
+    ok(tick_due(spec, ids, st, t) == [], "tick: without a baseline no past slot is due")
+    (st / "disabled").mkdir()
+    (st / "disabled" / "x").touch()
+    ok(tick_due(spec, ids, st, t.replace(hour=14)) == ["h"], "tick: a slot since the last look is due; a disabled job is not")
+    ok(tick_due(spec, ids, st, t.replace(hour=14, minute=30)) == [], "tick: a second fire in the same slot starts nothing")
+    ok(tick_due(spec, ids, st, datetime(2026, 10, 3, 8, 10), at_load=True) == ["h", "d", "l"],
+       "tick: after a night asleep, each job with a missed slot runs once, and run_at_load runs at load")
+    request_start(st, "x")
+    ok(tick_due(spec, ids, st, datetime(2026, 10, 3, 8, 11)) == ["x"], "tick: a start request runs the job, also a disabled one")
+    (st / "start" / "x").write_text(repr(time.time() - START_TTL - 5))
+    ok(tick_due(spec, ids, st, datetime(2026, 10, 3, 8, 12)) == [] and not (st / "start" / "x").exists(),
+       "tick: an expired start request is dropped, not run")
+    with Locks(st, ["h"], 0, sub="running"):
+        ok(tick_due(spec, ["h"], st, datetime(2026, 10, 3, 9, 0)) == [], "tick: a running job is passed over")
+    first = lambda *a, **k: subprocess.CompletedProcess(a[0], 0, "\trunes = 9\n\truns = 1\n", "")
+    ok(tick_at_load(CTX["spec"], {"XPC_SERVICE_NAME": tick_label(CTX["spec"])}, first)
+       and not tick_at_load(CTX["spec"], {"XPC_SERVICE_NAME": "application.com.apple.Terminal.1"}, first)
+       and not tick_at_load(CTX["spec"], {}, first), "tick: only the agent's own first run counts as its load")
+    if os.name == "nt":
+        return
+    # a real run from the tick: a step leaves a sleeper behind; it must end with the run
+    spec_f, pidf, rst = tmp / "tick-jobs.toml", tmp / "tick-leftover.pid", tmp / "tick-run"
+    code = ("import subprocess,sys;p=subprocess.Popen([sys.executable,'-c','import time;time.sleep(60)']);"
+            f"open({str(pidf)!r},'w').write(str(p.pid))")
+    spec_f.write_text(f"[job.leak]\ncommand = {json.dumps([PY, '-c', code])}\n")
+    spawn_run("leak", spec_f, rst)
+    deadline, pid, gone = time.time() + 20, None, False
+    while time.time() < deadline and not read_record(rst, "leak"):
+        time.sleep(0.1)
+    pid = int(pidf.read_text()) if pidf.exists() else None
+    while pid and time.time() < deadline and not gone:
+        try:
+            os.kill(pid, 0)
+            time.sleep(0.1)
+        except OSError:
+            gone = True
+    if pid and not gone:
+        os.kill(pid, 9)
+    rec = read_record(rst, "leak")
+    ok(rec and rec["status"] == "ok" and rec["trigger"] == "scheduled" and gone,
+       f"tick: a run it starts records, and what its step left running ends with it ({rec and rec['status']}, gone={gone})")
+
+
 def check_review(ok, tmp):
     """Regressions for the first external review (2026-10-03)."""
     q = lambda *_: None
@@ -3670,8 +3911,11 @@ def check_review(ok, tmp):
        and cmds[3] == ["/bin/sh", "-c", "/bin/a > /tmp/out"],
        "import: $, ~ and a truncating > stay in sh -c; plain argv with >> is still split")
 
-    # launchd reinstall: unload the old copy (may fail), clear a disable, then bootstrap
-    acts = plan_install({"n": mkjob("n", schedule="0 * * * *")}, {**CTX, "state": str(tmp / "ri")}, tmp / "ri-agents", "")
+    # launchd reinstall: unload the old copy (may fail), then bootstrap; an unchanged, loaded agent stays
+    ra, rctx, one = tmp / "ri-agents", {**CTX, "state": str(tmp / "ri")}, {"n": mkjob("n", schedule="0 * * * *")}
+    ra.mkdir()
+    (ra / f"{tick_label(CTX['spec'])}.plist").write_bytes(b"old")
+    acts = plan_install(one, rctx, ra, "")
     runs = [(k, a[1]) for k, a, _ in acts if k in ("run", "try")]
     ok(runs == [("try", "bootout"), ("run", "enable"), ("run", "bootstrap")], "install launchd: reinstall boots out the loaded copy")
     calls = []
@@ -3682,6 +3926,10 @@ def check_review(ok, tmp):
             raise subprocess.CalledProcessError(5, a)
     apply_plan(acts, flaky)
     ok(calls == ["bootout", "enable", "bootstrap"], "install launchd: a failed bootout (not loaded) does not stop the install")
+    same = plan_install(one, rctx, ra, "", "launchd", {tick_label(CTX["spec"])})
+    ok(not [a for k, a, _ in same if k != "mkdir"], "install launchd: an unchanged, loaded agent is not touched (no new macOS notice)")
+    moved = plan_install({"n": mkjob("n", schedule="5 * * * *")}, rctx, ra, "", "launchd", {tick_label(CTX["spec"])})
+    ok([a[1] for k, a, _ in moved if k == "run"] == ["bootout", "enable", "bootstrap"], "install launchd: a changed schedule reloads the agent")
 
     # crontab is read only when a job replaces a cron line
     def no_crontab(*a, **k):
@@ -3801,8 +4049,9 @@ def check_review2(ok, tmp):
     nat = {"old": (True, True), "new": (True, False)}
     acts = plan_admin("install", spec, "launchd", la, ["new", "old"], nat, ctx={**CTX, "state": str(tmp / "r2st")})
     steps = [(k, a[1] if k in ("run", "try") else Path(a).name) for k, a, _ in acts]
-    ok(steps[:2] == [("run", "bootout"), ("rm", f"{PREFIX}.old.plist")] and ("rm", f"{PREFIX}.new.plist") not in steps,
-       "install: retires a takt job the spec no longer names, before installing")
+    ok(steps[:2] == [("run", "bootout"), ("rm", f"{PREFIX}.old.plist")] and ("rm", f"{PREFIX}.new.plist") in steps
+       and steps[-1] == ("run", "bootstrap") and ("write", f"{tick_label(CTX['spec'])}.plist") in steps,
+       "install: retires a takt job the spec no longer names, and moves an agent per job to the tick agent")
     un = plan_admin("uninstall", spec, "launchd", la, ["new", "old"], nat)
     ok([(k, a[1] if k == "run" else Path(a).name) for k, a, _ in un]
        == [("rm", f"{PREFIX}.new.plist"), ("run", "bootout"), ("rm", f"{PREFIX}.old.plist")],
@@ -3959,10 +4208,11 @@ def check_review4(ok, tmp):
     # launchd install: a loaded job must boot out first, and a refusal stops before any write
     la, ctx = tmp / "r4-la", {**CTX, "state": str(tmp / "r4-st")}
     spec = {"n": mkjob("n", schedule="0 * * * *", replaces=["launchd:com.example.old"])}
-    loaded_all = {f"{PREFIX}.n", "com.example.old"}
+    loaded_all = {f"{PREFIX}.n", "com.example.old", tick_label(CTX["spec"])}
     acts = plan_install(spec, ctx, la, "", "launchd", loaded_all)
     boots = [(k, a[-1].rsplit("/", 1)[-1]) for k, a, _ in acts if k in ("run", "try") and a[1] == "bootout"]
-    ok(boots == [("run", "com.example.old"), ("run", f"{PREFIX}.n")], "install launchd: a loaded job's bootout must succeed")
+    ok(boots == [("run", "com.example.old"), ("run", f"{PREFIX}.n"), ("run", tick_label(CTX["spec"]))],
+       "install launchd: a loaded job's bootout must succeed")
     acts0 = plan_install(spec, ctx, la, "", "launchd", set())
     ok(not [a for k, a, _ in acts0 if k in ("run", "try") and a[1] == "bootout"],
        "install launchd: a job that is not loaded is not booted out")
@@ -3974,7 +4224,7 @@ def check_review4(ok, tmp):
         apply_plan(acts, refuse)
         ok(False, "install launchd: a refused bootout stops before the plist is moved or written")
     except subprocess.CalledProcessError:
-        ok(not (la / f"{PREFIX}.n.plist").exists() and not (tmp / "r4-st/retired").exists(),
+        ok(not (la / f"{tick_label(CTX['spec'])}.plist").exists() and not (tmp / "r4-st/retired").exists(),
            "install launchd: a refused bootout stops before the plist is moved or written")
 
     # inventory: a loaded takt label with no plist, and an id named on the command line
@@ -4382,7 +4632,7 @@ def check_windows_jobs(ok, tmp):
     ev = trig.find(f"{{{TS_NS}}}EventTrigger")
     ok(ev is not None and ev.find(f"{{{TS_NS}}}Subscription").text == sub and len(trig) == 2,
        "schtasks: on_event adds an EventTrigger with the query, next to the logon trigger")
-    for render in (lambda: render_launchd(j, CTX), lambda: render_systemd(j, CTX)):
+    for render in (lambda: render_tick([j], CTX), lambda: render_systemd(j, CTX)):
         try:
             render()
             ok(False, "launchd/systemd: on_event is refused")
@@ -4392,7 +4642,7 @@ def check_windows_jobs(ok, tmp):
     import io
     with contextlib.redirect_stderr(io.StringIO()):
         made = stage({"e": j, "p": mkjob("p", schedule="0 * * * *")}, CTX, d / "stage", ["launchd", "schtasks"])
-    ok(sorted(m.name for m in made) == sorted([f"{PREFIX}.p.plist", "takt-e.xml", "takt-p.xml"]),
+    ok(sorted(m.name for m in made) == sorted([f"{tick_label(CTX['spec'])}.plist", "takt-e.xml", "takt-p.xml"]),
        "render: a Windows-only job is skipped for launchd, rendered for schtasks")
 
     acts = plan_install({"n": mkjob("n", schedule="*/10 * * * *", replaces=["schtasks:\\Old-Task"])},
@@ -4410,7 +4660,7 @@ def check_owned(ok, tmp):
     one, two = tmp / "specs/one.toml", tmp / "specs/two.toml"
     for jid, spec_path in (("a", one), ("b", two)):
         ctx = {**CTX, "spec": str(spec_path)}
-        (la / f"{PREFIX}.{jid}.plist").write_bytes(render_launchd(mkjob(jid, schedule="0 * * * *"), ctx))
+        (la / f"{tick_label(spec_path)}.plist").write_bytes(render_tick([mkjob(jid, schedule="0 * * * *")], ctx))
     ok(installed_from("launchd", la, "a", one) and not installed_from("launchd", la, "a", two)
        and not installed_from("launchd", la, "zzz", one), "owned: a job belongs to the jobs file its plist runs")
     x = tmp / "owned-x"
@@ -4420,11 +4670,13 @@ def check_owned(ok, tmp):
     nat = {"a": (True, True), "b": (True, True)}
     owned = [i for i in ("a", "b") if installed_from("launchd", la, i, two)]
     acts = plan_admin("install", {"c": mkjob("c", schedule="0 * * * *")}, "launchd", la, ["a", "b"], nat,
-                      ctx={**CTX, "state": str(tmp / "owned-st"), "spec": str(two)}, loaded={f"{PREFIX}.a", f"{PREFIX}.b"}, owned=owned)
-    gone = [Path(a).name for k, a, _ in acts if k == "rm"]
-    ok(gone == [f"{PREFIX}.b.plist"], "install: retires only the stale jobs of its own jobs file")
+                      ctx={**CTX, "state": str(tmp / "owned-st"), "spec": str(two)}, loaded={tick_label(one), tick_label(two)}, owned=owned)
+    agents = [(Path(a).name, plistlib.loads(b)["ProgramArguments"][-1]) for k, a, b in acts if k == "write" and Path(a).suffix == ".plist"]
+    ok(agents == [(f"{tick_label(two)}.plist", "c")] and not [a for k, a, _ in acts if k == "rm"]
+       and [a[-1] for k, a, _ in acts if k == "run" and a[1] == "bootout"] == [f"gui/{_uid()}/{tick_label(two)}"],
+       "install: rewrites only its own jobs file's agent, without the stale job")
     un = plan_admin("uninstall", {}, "launchd", la, ["a", "b"], nat, owned=owned)
-    ok([Path(a).name for k, a, _ in un if k == "rm"] == [f"{PREFIX}.b.plist"], "uninstall: removes only its own jobs file's jobs")
+    ok([Path(a).name for k, a, _ in un if k == "rm"] == [f"{tick_label(two)}.plist"], "uninstall: removes only its own jobs file's jobs")
 
 
 def check_web(ok, tmp):
@@ -4712,7 +4964,7 @@ def check_pub_review1(ok, tmp):
     la = tmp / "pr1-la"
     la.mkdir()
     a_spec, b_spec, backup = tmp / "pr1/a.toml", tmp / "pr1/b.toml", tmp / "pr1/b.toml.backup"
-    (la / f"{PREFIX}.shared.plist").write_bytes(render_launchd(mkjob("shared", schedule="0 * * * *"), {**CTX, "spec": str(a_spec)}))
+    (la / f"{tick_label(a_spec)}.plist").write_bytes(render_tick([mkjob("shared", schedule="0 * * * *")], {**CTX, "spec": str(a_spec)}))
     nat = {"shared": (True, True)}
     owned_b = [i for i in ["shared"] if installed_from("launchd", la, i, b_spec)]
     try:
@@ -4723,9 +4975,9 @@ def check_pub_review1(ok, tmp):
         ok("another jobs file" in str(e), "install: refuses a job id that another jobs file installed")
     un = plan_admin("uninstall", {"shared": mkjob("shared")}, "launchd", la, ["shared"], nat, owned=owned_b)
     ok(un == [], "uninstall: leaves a same-named job of another jobs file alone")
-    (la / f"{PREFIX}.bk.plist").write_bytes(render_launchd(mkjob("bk", schedule="0 * * * *"), {**CTX, "spec": str(backup)}))
+    (la / f"{tick_label(backup)}.plist").write_bytes(render_tick([mkjob("bk", schedule="0 * * * *")], {**CTX, "spec": str(backup)}))
     amp = tmp / "pr1/R&D.toml"
-    (la / f"{PREFIX}.amp.plist").write_bytes(render_launchd(mkjob("amp", schedule="0 * * * *"), {**CTX, "spec": str(amp)}))
+    (la / f"{tick_label(amp)}.plist").write_bytes(render_tick([mkjob("amp", schedule="0 * * * *")], {**CTX, "spec": str(amp)}))
     sd = tmp / "pr1-sd"
     sd.mkdir()
     spaced = tmp / "pr1/with space.toml"
@@ -4813,7 +5065,7 @@ def check_pub_review2(ok, tmp):
     # a case twin installed from another jobs file is foreign too
     la = tmp / "pr2-la"
     la.mkdir()
-    (la / f"{PREFIX}.Foo.plist").write_bytes(render_launchd(mkjob("Foo", schedule="0 * * * *"), {**CTX, "spec": str(tmp / "pr2/a.toml")}))
+    (la / f"{tick_label(tmp / 'pr2/a.toml')}.plist").write_bytes(render_tick([mkjob("Foo", schedule="0 * * * *")], {**CTX, "spec": str(tmp / "pr2/a.toml")}))
     b = tmp / "pr2/b.toml"
     try:
         plan_admin("install", {"foo": mkjob("foo", schedule="0 * * * *")}, "launchd", la, ["Foo"], {"Foo": (True, True)},
@@ -5303,7 +5555,7 @@ def check_examples(ok, tmp):
     ok(set(r["lock"]) & set(y["lock"]) and "token-refresh" in y["after"],
        "examples/jobs.toml: the colliding pair shares a lock and ingest is after the refresh")
     ok(all(d["Minute"] == 0 for j in spec.values() for d in
-           (lambda v: [v] if isinstance(v, dict) else v)(plistlib.loads(render_launchd(j, CTX))["StartCalendarInterval"])),
+           plistlib.loads(render_tick([j], CTX))["StartCalendarInterval"]),
        "examples/jobs.toml: every slot is minute 0, no offset to dodge a collision")
     ok([s["id"] for s in y["steps"]] == ["index", "ingest"] and y["steps"][1]["report"] == "json-failed-sources",
        "examples/jobs.toml: the ingest chain reports failed sources from its last step")
