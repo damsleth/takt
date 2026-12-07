@@ -24,7 +24,9 @@ Docs: https://github.com/damsleth/takt/tree/main/docs
 from __future__ import annotations
 
 import argparse
+import base64
 import csv
+import getpass
 import hashlib
 import hmac
 import ipaddress
@@ -259,15 +261,24 @@ def normalize(jid, j) -> dict:
         raise ValueError(f"job {jid}: two steps have the same id")
     if not steps:
         raise ValueError(f"job {jid}: no command or step")
+    secrets = j.get("secrets", [])
+    if not (isinstance(secrets, list) and all(file_name_ok(s) for s in secrets)):
+        raise ValueError(f"job {jid}: secrets is a list of secret names (letters, digits, - and _)")
+    env = j.get("env", {})
+    if not isinstance(env, dict) or not all(ENV_RE.fullmatch(k) and secret_ref(v) for k, v in env.items()):
+        raise ValueError(f"job {jid}: env is a table of NAME = \"secret:<name>\"")
     job = {"id": jid, "schedule": j.get("schedule"), "run_at_load": bool(j.get("run_at_load")),
            "catch_up": j.get("catch_up", "run-once"), "lock": list(j.get("lock", [])),
            "after": list(j.get("after", [])), "needs": list(j.get("needs", [])),
            "wants": list(j.get("wants", [])), "bundle": j.get("bundle"),
            "lock_timeout": int(j.get("lock_timeout", 900)), "replaces": list(j.get("replaces", [])),
            "on_event": j.get("on_event"), "notify": j.get("notify"), "ssh_key": j.get("ssh_key"),
-           "notify_after": int(j.get("notify_after", 1)), "steps": steps}
+           "notify_after": int(j.get("notify_after", 1)), "secrets": list(secrets), "env": dict(env), "steps": steps}
     if job["ssh_key"] is not None and not (isinstance(job["ssh_key"], str) and job["ssh_key"]):
-        raise ValueError(f"job {jid}: ssh_key is the path of a private key file")
+        raise ValueError(f"job {jid}: ssh_key is the path of a private key file, or secret:<name>")
+    # every secret the run decrypts: the files, the env values and an ssh key kept as a secret
+    job["secret_names"] = sorted({*secrets, *(secret_ref(v) for v in env.values()),
+                                  *filter(None, [secret_ref(job["ssh_key"])])})
     if job["notify"] is not None and not notify_ok(job["notify"]):
         raise ValueError(f"job {jid}: notify is ntfy://<topic> or an http(s):// URL with a host")
     if job["notify_after"] < 1:
@@ -319,7 +330,8 @@ def load_spec(path) -> dict:
         spec[UPDATE_ID] = update_job(cfg, path)
     if (tok := cfg.get("notify_token")) is not None:
         if not isinstance(tok, str):
-            raise ValueError("settings.notify_token: the path of a file that holds the token")
+            raise ValueError("settings.notify_token: the path of a file that holds the token, or secret:<name>")
+        secret_ref(tok)  # a bad secret name fails here, not at the first send
         for j in spec.values():
             j["notify_token"] = tok
     if len({j.lower() for j in spec}) != len(spec):  # records, markers and units would share a file
@@ -373,6 +385,10 @@ def toml_job(j) -> str:
         out.append(f"lock_timeout = {j['lock_timeout']}")
     if j.get("ssh_key"):
         out.append(f"ssh_key = {toml_val(j['ssh_key'])}")
+    if j.get("secrets"):
+        out.append(f"secrets = {toml_val(j['secrets'])}")
+    if j.get("env"):
+        out.append("env = {" + ", ".join(f"{k} = {toml_val(v)}" for k, v in j["env"].items()) + "}")
     if j.get("notify"):
         out.append(f"notify = {toml_val(j['notify'])}")
     if j.get("notify_after", 1) != 1:
@@ -597,11 +613,234 @@ def preflight(job, cache=None):
         for n in job[key]:
             ok, detail = check_need(n, cache)
             rows.append({"need": need_label(n), "hard": hard, "ok": ok, "detail": detail})
-    if sk := job.get("ssh_key"):  # a missing key would fall back to the agent and prompt, so skip instead
+    sk = job.get("ssh_key")
+    if sk and not secret_ref(sk):  # a missing key would fall back to the agent and prompt, so skip instead
         p = os.path.expanduser(sk)
         can = os.access(p, os.R_OK)
         rows.append({"need": "ssh_key", "hard": True, "ok": can, "detail": f"{'can' if can else 'cannot'} read {p}"})
+    for name in job.get("secret_names", []):
+        rows += secret_rows(name)
     return rows
+
+
+# -------------------------------------------------------------------- secrets
+# A scheduled job cannot answer a 1Password approval or a passphrase prompt. Each host keeps the
+# credentials of its jobs in the store of its OS, and takt decrypts them for one run into a private
+# directory (docs/jobs.md#secrets). takt decrypts them itself, not systemd (LoadCredentialEncrypted):
+# a job pulled in by `after` runs in another job's unit, and `takt run` runs in no unit at all.
+
+ENV_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+SECRETS_DIR = CONFIG / "secrets"  # <name>.json metadata; on Linux and Windows also the encrypted value
+EXPIRY_WARN_DAYS = 14
+
+
+class SecretError(ValueError):
+    pass
+
+
+def secret_ref(v):
+    """"secret:<name>" -> name; any other value -> None. A bad name raises."""
+    if not (isinstance(v, str) and v.startswith("secret:")):
+        return None
+    name = v[len("secret:"):]
+    if not file_name_ok(name):
+        raise ValueError(f"{v!r}: a secret name has letters, digits, - and _, and is no Windows device name")
+    return name
+
+
+def secret_backend():
+    return "keychain" if sys.platform == "darwin" else ("dpapi" if os.name == "nt" else "systemd-creds")
+
+
+def _secrets_dir():
+    SECRETS_DIR.mkdir(parents=True, exist_ok=True)
+    if os.name != "nt":
+        os.chmod(SECRETS_DIR, 0o700)
+    return SECRETS_DIR
+
+
+def _store_run(argv, inp=None):
+    try:
+        r = subprocess.run(argv, input=inp, capture_output=True, timeout=60, **NO_WINDOW)
+    except (OSError, subprocess.SubprocessError) as e:
+        raise SecretError(f"{argv[0]}: {e}") from None
+    if r.returncode:
+        raise SecretError(f"{' '.join(argv[:2])} exit {r.returncode}: {r.stderr.decode(errors='replace').strip()[-200:]}")
+    return r.stdout
+
+
+def _dpapi(data, name, protect):
+    """Windows DPAPI for the current user. The name is the entropy, so a blob does not decrypt under another name."""
+    import ctypes
+    from ctypes import wintypes
+
+    class Blob(ctypes.Structure):
+        _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
+
+    def blob(b):
+        buf = ctypes.create_string_buffer(b, len(b))
+        return Blob(len(b), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char))), buf
+    crypt32, kernel32 = ctypes.windll.crypt32, ctypes.windll.kernel32
+    fn = crypt32.CryptProtectData if protect else crypt32.CryptUnprotectData
+    fn.argtypes = [ctypes.POINTER(Blob), ctypes.c_void_p, ctypes.POINTER(Blob), ctypes.c_void_p, ctypes.c_void_p,
+                   wintypes.DWORD, ctypes.POINTER(Blob)]
+    fn.restype = wintypes.BOOL
+    kernel32.LocalFree.argtypes, kernel32.LocalFree.restype = [ctypes.c_void_p], ctypes.c_void_p
+    (src, keep1), (ent, keep2), out = blob(data), blob(name.encode()), Blob()
+    if not fn(ctypes.byref(src), None, ctypes.byref(ent), None, None, 0x1, ctypes.byref(out)):  # 0x1: UI_FORBIDDEN
+        raise SecretError(f"DPAPI failed (error {ctypes.GetLastError()})")
+    try:
+        return ctypes.string_at(out.pbData, out.cbData)
+    finally:
+        kernel32.LocalFree(ctypes.cast(out.pbData, ctypes.c_void_p))
+
+
+def _store_put(name, value):
+    be = secret_backend()
+    if be == "keychain":
+        # `security -i` reads the command on stdin, so the value is never in argv (ps). Base64 makes it one
+        # quoted word. `-T /usr/bin/security`: takt reads it through that binary, so no prompt appears.
+        b64 = base64.b64encode(value).decode()
+        _store_run(["security", "-i"], f'add-generic-password -U -a takt -s takt:{name} -T /usr/bin/security -w "{b64}"\n'.encode())
+        return
+    d = _secrets_dir()
+    tmp = d / f".{name}.{os.getpid()}.tmp"
+    try:
+        if be == "systemd-creds":
+            _store_run(["systemd-creds", "encrypt", "--user", f"--name={name}", "-", str(tmp)], value)
+            os.replace(tmp, d / f"{name}.cred")
+        else:
+            tmp.write_bytes(_dpapi(value, name, True))
+            os.replace(tmp, d / f"{name}.dpapi")
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _store_get(name):
+    be = secret_backend()
+    if be == "keychain":
+        out = _store_run(["security", "find-generic-password", "-a", "takt", "-s", f"takt:{name}", "-w"])
+        try:
+            return base64.b64decode(out.strip(), validate=True)
+        except ValueError:
+            raise SecretError("the keychain item is not one that takt wrote") from None
+    p = SECRETS_DIR / f"{name}.{'cred' if be == 'systemd-creds' else 'dpapi'}"
+    if not p.exists():
+        raise SecretError(f"{p} is missing")
+    if be == "systemd-creds":  # --name: a file renamed to another secret does not decrypt
+        return _store_run(["systemd-creds", "decrypt", "--user", f"--name={name}", str(p), "-"])
+    return _dpapi(p.read_bytes(), name, False)
+
+
+def _store_rm(name):
+    if secret_backend() == "keychain":
+        subprocess.run(["security", "delete-generic-password", "-a", "takt", "-s", f"takt:{name}"], capture_output=True)
+    for ext in ("cred", "dpapi"):
+        (SECRETS_DIR / f"{name}.{ext}").unlink(missing_ok=True)
+
+
+SECRET_STORE = {"put": _store_put, "get": _store_get, "rm": _store_rm}  # the self-check swaps these; nothing else does
+
+
+def secret_meta(name):
+    try:
+        return json.loads((SECRETS_DIR / f"{name}.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def secret_names():
+    return sorted(p.stem for p in SECRETS_DIR.glob("*.json")) if SECRETS_DIR.is_dir() else []
+
+
+def secret_set(name, value, expires=None):
+    """Store the bytes as given, then read them back, so a store that did not keep them fails here, not in a job."""
+    if not file_name_ok(name):
+        raise SecretError("a secret name has letters, digits, - and _")
+    if not value:
+        raise SecretError("the value is empty")
+    SECRET_STORE["put"](name, value)
+    if SECRET_STORE["get"](name) != value:
+        raise SecretError(f"the {secret_backend()} store did not keep the value")
+    meta = {"backend": secret_backend(), "created": datetime.now().isoformat(timespec="seconds"),
+            "expires": expires.isoformat() if expires else None}
+    f = _secrets_dir() / f"{name}.json"
+    tmp = f.with_name(f".{f.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(meta) + "\n", encoding="utf-8")
+    os.replace(tmp, f)
+
+
+def secret_get(name):
+    if secret_meta(name) is None:
+        raise SecretError(f"secret {name} is not stored on this host (takt secret set {name})")
+    try:
+        return SECRET_STORE["get"](name)
+    except SecretError as e:
+        raise SecretError(f"secret {name}: {e}") from None
+
+
+def secret_rm(name):
+    SECRET_STORE["rm"](name)
+    (SECRETS_DIR / f"{name}.json").unlink(missing_ok=True)
+
+
+def secret_state(meta, today=None):
+    """-> (state, days left). state: missing, expired, expiring or ok."""
+    if meta is None:
+        return "missing", None
+    if not meta.get("expires"):
+        return "ok", None
+    left = (datetime.strptime(meta["expires"], "%Y-%m-%d").date() - (today or datetime.now().date())).days
+    return ("expired" if left < 0 else "expiring" if left <= EXPIRY_WARN_DAYS else "ok"), left
+
+
+def secret_rows(name, today=None):
+    """Preflight rows for one secret: a hard row (stored, not expired, decrypts), and a warning row
+    from EXPIRY_WARN_DAYS before the expiry date."""
+    need, meta = f"secret:{name}", secret_meta(name)
+    state, left = secret_state(meta, today)
+    if state == "missing":
+        return [{"need": need, "hard": True, "ok": False, "detail": f"not stored on this host (takt secret set {name})"}]
+    if state == "expired":
+        return [{"need": need, "hard": True, "ok": False, "detail": f"expired on {meta['expires']}"}]
+    try:
+        SECRET_STORE["get"](name)
+    except SecretError as e:
+        return [{"need": need, "hard": True, "ok": False, "detail": f"cannot decrypt: {e}"}]
+    rows = [{"need": need, "hard": True, "ok": True,
+             "detail": f"stored ({meta['backend']})" + (f", expires {meta['expires']}" if meta.get("expires") else "")}]
+    if state == "expiring":
+        rows.append({"need": need, "hard": False, "ok": False, "expires": meta["expires"],
+                     "detail": f"expires on {meta['expires']} (in {left} days): store a new value with takt secret set {name}"})
+    return rows
+
+
+def open_secrets(job):
+    """Decrypt the secrets of a job into a new private directory -> (dir, env for its steps).
+    The caller removes the directory after the run."""
+    base = os.environ.get("XDG_RUNTIME_DIR")  # Linux: tmpfs, readable by this user only
+    d = tempfile.mkdtemp(prefix=f"takt-{job['id']}-", dir=base if base and os.path.isdir(base) else None)
+    try:
+        vals = {}
+        for name in job["secret_names"]:
+            vals[name] = secret_get(name)
+            # 0o400 on POSIX; on Windows a read-only file would stop the removal, and the profile ACL guards it
+            fd = os.open(os.path.join(d, name), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0),
+                         0o600 if os.name == "nt" else 0o400)
+            with os.fdopen(fd, "wb") as f:
+                f.write(vals[name])
+        env = {"CREDENTIALS_DIRECTORY": d}
+        for k, ref in job["env"].items():
+            try:  # one line: the trailing newline of `op read` or `echo` does not belong in an env value
+                env[k] = vals[secret_ref(ref)].decode("utf-8").rstrip("\r\n")
+            except UnicodeDecodeError:
+                raise SecretError(f"env {k}: secret {secret_ref(ref)} is not UTF-8 text") from None
+        if sk := secret_ref(job.get("ssh_key")):
+            env["TAKT_SSH_KEY"] = os.path.join(d, sk)
+        return d, env
+    except BaseException:
+        shutil.rmtree(d, ignore_errors=True)
+        raise
 
 
 # ------------------------------------------------------------------------ run
@@ -736,8 +975,19 @@ def _execute(job, slot, trigger, pulled_by, pre):
     t0 = time.time()
     started = datetime.now().isoformat(timespec="seconds")
     # the user's ssh config maps TAKT_SSH_KEY to IdentityFile (docs/jobs.md#ssh-keys)
-    env = {**os.environ, "TAKT_SSH_KEY": os.path.expanduser(job["ssh_key"])} if job.get("ssh_key") else None
-    steps = [run_step(s, env) for s in job["steps"]]  # `;` semantics: a failed step does not stop the next
+    sk = job.get("ssh_key")
+    env = {**os.environ, "TAKT_SSH_KEY": os.path.expanduser(sk)} if sk and not secret_ref(sk) else None
+    creds = None
+    try:
+        if job.get("secret_names"):
+            creds, extra = open_secrets(job)
+            env = {**(env or os.environ), **extra}
+        steps = [run_step(s, env) for s in job["steps"]]  # `;` semantics: a failed step does not stop the next
+    except SecretError as e:  # decrypted at preflight; gone or changed since
+        steps = [{"id": "secrets", "exit": None, "failed": [], "note": str(e), "duration_s": 0, "status": "failed"}]
+    finally:
+        if creds:
+            shutil.rmtree(creds, ignore_errors=True)
     st = job_status(steps)
     return {"id": job["id"], "slot": slot.isoformat(), "trigger": trigger, "pulled_by": pulled_by,
             "started": started, "duration_s": round(time.time() - t0, 2), "status": st,
@@ -842,15 +1092,17 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def deliver(url, title, text, token=None):
-    """POST one notice. ntfy://topic is https://ntfy.sh/topic. token: the path of a file that holds
-    a bearer token (settings.notify_token); it is read at each send. -> None, or why it failed."""
+    """POST one notice. ntfy://topic is https://ntfy.sh/topic. token (settings.notify_token): secret:<name>,
+    or the path of a file that holds a bearer token; it is read at each send. -> None, or why it failed."""
     if url.startswith("ntfy://"):
         url = "https://ntfy.sh/" + url[len("ntfy://"):]
     # Cloudflare in front of a self-hosted ntfy refuses urllib's default agent (error 1010, HTTP 403)
     headers = {"Title": title.encode("ascii", "replace").decode(), "User-Agent": f"takt/{__version__}"}
     try:
         if token:
-            headers["Authorization"] = "Bearer " + Path(os.path.expanduser(token)).read_text(encoding="utf-8").strip()
+            ref = secret_ref(token)
+            value = secret_get(ref).decode("utf-8") if ref else Path(os.path.expanduser(token)).read_text(encoding="utf-8")
+            headers["Authorization"] = "Bearer " + value.strip()
         req = urllib.request.Request(url, data=text.encode("utf-8"), method="POST", headers=headers)
         (urllib.request.build_opener(NoRedirect()).open(req, timeout=15) if token else
          urllib.request.urlopen(req, timeout=15)).read()
@@ -904,6 +1156,11 @@ def finish(job, rec, state, now=None, say=print):
             for s, js in zip(rec["steps"], job["steps"]):
                 if "_value" in s and s["status"] == "ok":
                     s["note"] = watch(js, ns.setdefault("steps", {}).setdefault(js["id"], {}), s["_value"], now, send)
+            # one notice for each secret that expires soon, told again only when its expiry date changes
+            told = ns.setdefault("expiry", {})
+            for p in rec.get("preflight") or []:
+                if p.get("expires") and not p["ok"] and told.get(p["need"]) != p["expires"] and send(f"{p['need']} {p['detail']}"):
+                    told[p["need"]] = p["expires"]
             tmp = f.with_name(f".{f.name}.{os.getpid()}.tmp")
             tmp.write_text(json.dumps(ns) + "\n")
             os.replace(tmp, f)
@@ -3030,6 +3287,70 @@ def init_spec(path: Path):
     return 0
 
 
+def secret_main(a, stdin=None):
+    """takt secret set|list|rm. The value of `set` comes from stdin, or from a hidden prompt on a terminal:
+    never from argv, which ps shows and `--host` would send in the ssh command line."""
+    stdin = stdin or sys.stdin
+    if a.secret_cmd == "list":
+        used = {}
+        try:
+            spec = load_spec(a.spec) if Path(a.spec).exists() else {}
+            tok = secret_ref(read_toml(a.spec).get("settings", {}).get("notify_token")) if spec else None
+        except ValueError:
+            spec, tok = {}, None
+        for j in spec.values():
+            for n in j.get("secret_names", []):
+                used.setdefault(n, []).append(j["id"])
+        if tok:
+            used.setdefault(tok, []).append("settings.notify_token")
+        rows = []
+        for n in sorted(set(secret_names()) | set(used)):
+            m = secret_meta(n)
+            rows.append({"name": n, "state": secret_state(m)[0], "backend": (m or {}).get("backend"),
+                         "created": (m or {}).get("created"), "expires": (m or {}).get("expires"), "used_by": used.get(n, [])})
+        if a.json:
+            print(json.dumps(rows, indent=1))
+        else:
+            print("\n".join(f"{r['name']:22} {r['state']:9} {r['backend'] or '-':14} {r['expires'] or '-':10}  "
+                            f"{', '.join(r['used_by']) or '-'}" for r in rows) or "no secrets on this host")
+        return 1 if any(r["state"] in ("missing", "expired") and r["used_by"] for r in rows) else 0
+    if not file_name_ok(a.name):
+        sys.exit(f"secret name {a.name!r}: use letters, digits, - and _")
+    if a.secret_cmd == "rm":
+        if not a.allow_writes:
+            print(f"PLAN remove secret {a.name} from the {secret_backend()} store of this host\n"
+                  "nothing written. Re-run with --allow-writes.")
+            return 0
+        if secret_meta(a.name) is None:
+            print(f"secret {a.name}: not stored on this host")
+            return 1
+        secret_rm(a.name)
+        print(f"secret {a.name}: removed")
+        return 0
+    exp = None
+    if a.expires:
+        try:
+            exp = datetime.strptime(a.expires, "%Y-%m-%d").date()
+        except ValueError:
+            sys.exit(f"--expires {a.expires!r}: use YYYY-MM-DD")
+    if not a.allow_writes:  # the value is not read: a plan never takes it
+        print(f"PLAN store secret {a.name} in the {secret_backend()} store of this host"
+              + (f", expires {exp}" if exp else "") + "\nnothing written. Re-run with --allow-writes and the value on stdin.")
+        return 0
+    if stdin.isatty():
+        value = getpass.getpass(f"value of {a.name}: ").encode()
+    else:
+        value = stdin.buffer.read() if hasattr(stdin, "buffer") else stdin.read().encode()
+    value = value.removeprefix(b"\xef\xbb\xbf")  # Windows PowerShell 5 starts text that it pipes with a BOM
+    try:
+        secret_set(a.name, value, exp)
+    except SecretError as e:
+        print(f"secret {a.name}: {e}", file=sys.stderr)
+        return 1
+    print(f"secret {a.name}: stored ({secret_backend()}, {len(value)} bytes)" + (f", expires {exp}" if exp else ""))
+    return 0
+
+
 def make_ctx(a):
     """Render context. `[settings] path/python` pin what the scheduler gets; a captured shell PATH
     can carry throwaway entries (fnm multishells), so the spec should pin it."""
@@ -3099,6 +3420,17 @@ def build_parser():
     w.add_argument("--port", type=int, help=f"default settings.web_port, else {WEB_PORT}")
     w.add_argument("--bind", help="address to listen on (default: this device's Tailscale IPv4)")
     w.add_argument("--allow-writes", action="store_true", help="show start/enable/disable buttons")
+    se = sub.add_parser("secret", help="credentials for unattended jobs, kept on this host (docs/jobs.md#secrets)")
+    ss = se.add_subparsers(dest="secret_cmd", required=True)
+    s1 = common(ss.add_parser("set", help="store a secret; the value comes from stdin (--allow-writes)"))
+    s1.add_argument("name")
+    s1.add_argument("--expires", help="YYYY-MM-DD: takt warns 14 days before and skips the jobs after")
+    s1.add_argument("--allow-writes", action="store_true")
+    s2 = common(ss.add_parser("list", help="names, state, expiry and the jobs that use them; never values"))
+    s2.add_argument("--json", action="store_true")
+    s3 = common(ss.add_parser("rm", help="remove a secret (--allow-writes)"))
+    s3.add_argument("name")
+    s3.add_argument("--allow-writes", action="store_true")
     return ap
 
 
@@ -3138,6 +3470,8 @@ def main(argv=None):
         if not res:
             print("no web hosts in settings.web")
         return 0 if all(r == "ok" for r in res.values()) else 1
+    if a.cmd == "secret":
+        return secret_main(a)
     if a.cmd == "web":
         return web_main(a)
     if a.cmd == "tick":
@@ -3322,6 +3656,7 @@ def self_check():
         check_status_scope(ok, tmp)
         check_windows_jobs(ok, tmp)
         check_ssh_key(ok, tmp)
+        check_secrets(ok, tmp)
         check_owned(ok, tmp)
         check_web(ok, tmp)
         check_plans_apply(ok, tmp)
@@ -4603,6 +4938,171 @@ def check_ssh_key(ok, tmp):
         ok(False, "spec: a non-string ssh_key is rejected")
     except ValueError:
         ok(True, "")
+
+
+def check_secrets(ok, tmp):
+    """secrets: decrypted for one run into a private directory and removed after it; env and ssh_key from
+    secrets; a missing, undecryptable or expired secret skips the job; one notice when a secret expires soon;
+    the notify token; and the CLI never reads a value without --allow-writes and never prints one."""
+    import contextlib
+    import io
+    global SECRETS_DIR
+    d = tmp / "secrets"
+    d.mkdir()
+    vault = {}
+
+    def get(n):
+        if n not in vault:
+            raise SecretError("not in the store")
+        return vault[n]
+    saved = SECRETS_DIR, dict(SECRET_STORE), DELIVER[0]
+    SECRETS_DIR = d / "store"
+    SECRET_STORE.update(put=vault.__setitem__, get=get, rm=lambda n: vault.pop(n, None))
+    quiet, today = (lambda *_: None), datetime.now().date()
+    try:
+        key = "-----BEGIN KEY-----\nabc\n-----END KEY-----\n"
+        secret_set("api", b"tok-123\n")
+        secret_set("deploy-key", key.encode())
+        secret_set("other", b"o")
+        seen = d / "seen.json"
+        dump = [PY, "-c", "import json, os, stat, sys\n"
+                "d = os.environ.get('CREDENTIALS_DIRECTORY')\nfs = sorted(os.listdir(d)) if d else []\n"
+                "json.dump({'dir': d, 'files': {n: open(os.path.join(d, n)).read() for n in fs},"
+                " 'modes': {n: stat.S_IMODE(os.stat(os.path.join(d, n)).st_mode) for n in fs},"
+                " 'tok': os.environ.get('API_TOKEN'), 'ssh': os.environ.get('TAKT_SSH_KEY')}, open(sys.argv[1], 'w'))",
+                str(seen)]
+        every = "* * * * *"
+        spec = write_spec(d, mkjob("s", secrets=["api"], env={"API_TOKEN": "secret:api"}, ssh_key="secret:deploy-key",
+                                   command=dump),
+                          mkjob("plain", command=dump), mkjob("bin", env={"B": "secret:bin"}, command=dump),
+                          mkjob("dep", schedule=every, secrets=["other"], command=dump),
+                          mkjob("top", schedule=every, after=["dep"], secrets=["api"], command=[PY, "-c", "pass"]),
+                          mkjob("n", notify="https://example.invalid/t", secrets=["api"], command=[PY, "-c", "pass"]))
+        sp, st = load_spec(spec), d / "st"  # through the TOML round trip, as the scheduler runs it
+        ok(sp["s"]["secret_names"] == ["api", "deploy-key"], "secrets: files, env and ssh_key make the secret list")
+        code = run_job(sp, "s", st, say=quiet)
+        r = json.loads(seen.read_text())
+        ok(code == 0 and r["files"] == {"api": "tok-123\n", "deploy-key": key},
+           "secrets: the step reads each secret, byte for byte, from $CREDENTIALS_DIRECTORY")
+        ok(r["tok"] == "tok-123", "secrets: an env value is the secret without its trailing newline")
+        ok(r["dir"] and r["ssh"] == os.path.join(r["dir"], "deploy-key"), "secrets: ssh_key = secret:<name> sets TAKT_SSH_KEY to its file")
+        ok(os.name == "nt" or set(r["modes"].values()) == {0o400}, "secrets: the files are readable by the owner only")
+        ok(r["dir"] and not os.path.exists(r["dir"]), "secrets: the directory is removed after the run")
+        run_job(sp, "plain", st, say=quiet)
+        r = json.loads(seen.read_text())
+        ok(r["dir"] is None and r["tok"] is None and r["ssh"] is None, "secrets: a job without secrets gets none of them")
+        run_job(sp, "top", st, now=datetime(2026, 10, 1, 12, 0, 30), say=quiet)
+        r = json.loads(seen.read_text())
+        ok(read_record(st, "dep")["pulled_by"] == "top" and r["files"] == {"other": "o"},
+           "secrets: a job pulled in by after gets its own secrets, not the secrets of the job that pulled it in")
+        seen.unlink()
+        vault["bin"], base = b"\xff", os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir()
+        (SECRETS_DIR / "bin.json").write_text(json.dumps({"backend": "test", "expires": None}))
+        run_job(sp, "bin", st, say=quiet)
+        rec = read_record(st, "bin")
+        ok(rec["status"] == "failed" and "not UTF-8" in rec["steps"][0]["note"] and not seen.exists()
+           and not any(p.startswith("takt-bin-") for p in os.listdir(base)),
+           "secrets: an env value that is not text fails the run, runs no step and leaves no directory")
+        del vault["api"]
+        code, rec = run_job(sp, "s", st, say=quiet), read_record(st, "s")
+        ok(code == 2 and not seen.exists() and "secret:api" in rec["note"] and "cannot decrypt" in rec["note"],
+           "secrets: a secret that does not decrypt skips the job")
+        secret_rm("api")
+        code, rec = run_job(sp, "s", st, say=quiet), read_record(st, "s")
+        ok(code == 2 and "not stored on this host" in rec["note"] and "api" not in vault, "secrets: a missing secret skips the job")
+        secret_set("api", b"tok-123\n", today - timedelta(days=1))
+        code, rec = run_job(sp, "s", st, say=quiet), read_record(st, "s")
+        ok(code == 2 and "expired" in rec["note"], "secrets: an expired secret skips the job")
+        ok(secret_state({"expires": today.isoformat()}, today) == ("expiring", 0)
+           and secret_state({"expires": (today + timedelta(15)).isoformat()}, today)[0] == "ok",
+           "secrets: a secret is valid on its expiry date, and the warning starts 14 days before")
+        sent = []
+        DELIVER[0] = lambda url, title, text, token=None: sent.append(text)
+        secret_set("api", b"tok-123\n", today + timedelta(days=5))
+        code = run_job(sp, "n", st, say=quiet)
+        rec = read_record(st, "n")
+        ok(code == 0 and "warn secret:api: expires on" in detail_of(rec), "secrets: a secret that expires soon is a warning, the job runs")
+        run_job(sp, "n", st, say=quiet)
+        ok(len([t for t in sent if "secret:api" in t]) == 1, "secrets: one notice for a secret that expires soon, not one per run")
+        secret_set("api", b"tok-123\n", today + timedelta(days=6))
+        run_job(sp, "n", st, say=quiet)
+        ok(len([t for t in sent if "secret:api" in t]) == 2, "secrets: a new expiry date is told again")
+        DELIVER[0] = saved[2]
+        got = {}
+
+        class Sink(BaseHTTPRequestHandler):
+            def do_POST(self):
+                got["auth"] = self.headers.get("Authorization")
+                self.rfile.read(int(self.headers["Content-Length"]))
+                self.send_response(200)
+                self.end_headers()
+
+            def log_message(self, *a):
+                pass
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), Sink)
+        threading.Thread(target=srv.handle_request, daemon=True).start()
+        err = deliver(f"http://127.0.0.1:{srv.server_port}/t", "t", "x", token="secret:api")
+        srv.server_close()
+        ok(err is None and got.get("auth") == "Bearer tok-123", "secrets: notify_token = secret:<name> sends the secret as the bearer token")
+        ok("not stored" in (deliver("http://127.0.0.1:9/t", "t", "x", token="secret:nope") or ""),
+           "secrets: a missing notify secret is a notify error, not a crash")
+        for bad in ({"env": {"X": "plain"}}, {"env": {"1X": "secret:a"}}, {"secrets": ["a b"]}, {"ssh_key": "secret:con"}):
+            try:
+                mkjob("x", **bad)
+                ok(False, f"spec: {bad} is rejected")
+            except ValueError:
+                ok(True, "")
+        (d / "tok.toml").write_text('[settings]\nnotify_token = "secret:a b"\n[job.a]\ncommand = ["true"]\n')
+        try:
+            load_spec(d / "tok.toml")
+            ok(False, "spec: a bad secret name in notify_token is rejected")
+        except ValueError:
+            ok(True, "")
+
+        class NoRead(io.StringIO):
+            def read(self, *a):
+                raise AssertionError("read")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            try:
+                code = secret_main(build_parser().parse_args(["secret", "set", "cli", "--spec", str(spec)]), stdin=NoRead())
+            except AssertionError:
+                code = "read stdin"
+        ok(code == 0 and "cli" not in vault and "PLAN" in out.getvalue(), "secret set: without --allow-writes, no value is read or stored")
+        with contextlib.redirect_stdout(io.StringIO()):
+            code = secret_main(build_parser().parse_args(["secret", "set", "cli", "--expires", "2099-01-02", "--allow-writes",
+                                                          "--spec", str(spec)]), stdin=io.TextIOWrapper(io.BytesIO(b"v-1\n")))
+        ok(code == 0 and vault.get("cli") == b"v-1\n" and secret_meta("cli")["expires"] == "2099-01-02",
+           "secret set: stores the bytes from stdin and the expiry date")
+        with contextlib.redirect_stdout(io.StringIO()):
+            secret_main(build_parser().parse_args(["secret", "set", "bom", "--allow-writes", "--spec", str(spec)]),
+                        stdin=io.TextIOWrapper(io.BytesIO(b"\xef\xbb\xbftok\r\n")))
+        ok(vault.get("bom") == b"tok\r\n", "secret set: drops the BOM that Windows PowerShell 5 puts before piped text")
+        secret_rm("other")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = secret_main(build_parser().parse_args(["secret", "list", "--json", "--spec", str(spec)]))
+        rows = {r["name"]: r for r in json.loads(out.getvalue())}
+        ok(code == 1 and rows["other"]["state"] == "missing" and rows["other"]["used_by"] == ["dep"]
+           and rows["api"]["state"] == "expiring" and set(rows["api"]["used_by"]) == {"s", "top", "n"},
+           "secret list: state and the jobs that use each secret; exit 1 when a used secret is missing")
+        ok(all(v not in out.getvalue() for v in ("tok-123", "v-1", "BEGIN KEY")), "secret list: never prints a value")
+        with contextlib.redirect_stdout(io.StringIO()):
+            secret_main(build_parser().parse_args(["secret", "rm", "cli", "--spec", str(spec)]))
+            kept = "cli" in vault
+            secret_main(build_parser().parse_args(["secret", "rm", "cli", "--allow-writes", "--spec", str(spec)]))
+        ok(kept and "cli" not in vault and secret_meta("cli") is None, "secret rm: removes only with --allow-writes")
+        if os.name == "nt":
+            blob = _dpapi(b"x\x00y", "n", True)
+            ok(_dpapi(blob, "n", False) == b"x\x00y" and b"x\x00y" not in blob, "dpapi: round trip, no plaintext in the blob")
+            try:
+                _dpapi(blob, "other", False)
+                ok(False, "dpapi: a blob does not decrypt under another name")
+            except SecretError:
+                ok(True, "")
+    finally:
+        SECRETS_DIR, DELIVER[0] = saved[0], saved[2]
+        SECRET_STORE.update(saved[1])
 
 
 def check_windows_jobs(ok, tmp):
