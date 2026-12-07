@@ -70,6 +70,20 @@ A job with `notify` sends a failure alert after `notify_after` bad runs in a row
 
 `needs` skips the job and records the reason. `wants` records a warning and runs the job. The Full Disk Access check opens the protected file and names the binary that needs the grant: the interpreter in `[settings] python`, not the terminal.
 
+## Secrets
+
+Unattended jobs used the 1Password ssh agent. A job at 07:00 waited 33 minutes for an approval that nobody gave. So each host keeps the credentials of its jobs in the store of its OS: the login keychain on macOS, `systemd-creds --user` on Linux, DPAPI on Windows. 1Password is used only when you store or renew a value.
+
+takt decrypts the secrets itself and does not let systemd do it (`LoadCredentialEncrypted=`). A job that `after` pulls in runs in the unit of the other job, and `takt run` in a terminal runs in no unit. With systemd, neither would get its secrets. On Linux the files are in `$XDG_RUNTIME_DIR`, which is in memory, as the files of systemd are.
+
+The steps get files, not variables. A variable goes to each child process, and other processes of the same user can read it. The files are removed when the steps end. `env` exists for a tool that reads only a variable.
+
+The value of `secret set` comes from stdin, never from the command line, which `ps` shows and `--host` puts in the ssh command. On macOS, `security -i` reads the command on stdin for the same reason. `secret set` reads the value back, so a store that did not keep it fails at once and not at the next run of a job.
+
+A secret is only as safe as the user account: each process that runs as you can read it, as takt does. The access of each secret is what limits the damage: one secret for each job, the smallest access, and an expiry date.
+
+Not chosen: a 1Password service account (each host needs its token, which is the same problem one step later, and a run needs the network), and sops or age files in git (each host needs the age key without a password, and each host gets every secret).
+
 ## Backends
 
 | Spec | launchd | systemd | Task Scheduler |
@@ -98,6 +112,7 @@ macOS (Python 3.14), Ubuntu 24.04 aarch64 (Python 3.12, systemd user instance wi
 - **One agent on macOS**: a throwaway jobs file with 3 jobs installed as one agent. The `run_at_load` job ran 1 s after the bootstrap. The `*/1` job ran 2 s after the next minute, and the `sleep` that its step left in the background was gone after the run. `takt start` ran the manual job with the trigger `start`. `uninstall` removed the agent and the tick files.
 - **Locks**: two real processes in the same minute with a shared lock never overlap, and the second waits and succeeds. The same pair without the lock overlaps, so the test can see the failure. This passes on all three OSes.
 - **Live runs on Linux and Windows**: a probe job installed, fired at its slot from systemd and from Task Scheduler, was disabled, enabled, fired again at the next slot, was started by hand and was uninstalled. `status -A` over three hosts took 3.6 seconds.
+- **Secrets on the real stores**: on macOS (login keychain), on two Ubuntu 26.04 hosts (systemd 259, `systemd-creds --user`, no TPM2) and on Windows 11 (DPAPI), a job read a secret as a file, as an `env` value and as `TAKT_SSH_KEY`. The files had mode 400 (in `/run/user/<uid>` on Linux), and the directory was gone after the run. On Linux the job ran in a systemd user unit, the `.cred` file held no plaintext, and another user could not read it. On Windows the DPAPI blob held no plaintext, and a value piped from Windows PowerShell 5 came with a byte order mark, which `secret set` now drops. On macOS a launchd job read a keychain item without a prompt, and `ps` never showed the value. Copies of the self-test passed 473 of 473 checks on both Linux hosts and 471 of 471 on Windows. 8 one-line breaks of the secret code on copies each made the self-test fail.
 - **Real data on macOS**: `import-plist` read the real token-refresh plist, and `import-cron` read 12 crontab jobs. The rendered plists put every slot at minute 0.
 - **A watch on a live source**: a `new-items` watch read the Bærum planning archive (two `curl` calls and `jq`) into a local HTTP sink. The first read stored 10 cases and sent nothing. The second read found nothing new. With 2 cases removed from the state, it sent exactly those 2. Without the session cookie, `jq` failed (exit 4) twice, and one alert came after the second run (`notify_after = 2`). With the cookie back, it sent one recovery notice. Each read took 1.3 to 2.2 seconds.
 

@@ -2,7 +2,7 @@
 
 takt reads `~/.config/takt/jobs.toml` unless you give `--spec <file>` after the command. `--state <dir>` sets the state directory the same way.
 
-`install`, `uninstall`, `push`, `start`, `enable` and `disable` change the scheduler or another host. Without `--allow-writes`, they show a plan and stop. `run` executes a job at once, `init` writes a new jobs file, and `render` writes files to a folder.
+`install`, `uninstall`, `push`, `start`, `enable`, `disable`, `secret set` and `secret rm` change the scheduler, another host or the secrets of this host. Without `--allow-writes`, they show a plan and stop. `run` executes a job at once, `init` writes a new jobs file, and `render` writes files to a folder.
 
 ## Daily use
 
@@ -47,6 +47,9 @@ A device in `[settings] web` shows every device on its web page whatever the mod
 | `takt run <id>` | Runs a job through the wrapper now, in this terminal. The scheduler calls this command. |
 | `takt run <id> --dry-run` | Shows the locks, the `after` order, the preflight result and the steps. Runs nothing. |
 | `takt render [--out DIR]` | Writes the launchd, systemd and Task Scheduler files to `DIR` (default `./staging`). |
+| `takt secret set <name> [--expires YYYY-MM-DD]` | Stores a secret for unattended jobs in the store of this OS. The value comes from stdin. On a terminal, takt asks for it and does not show it. Needs `--allow-writes`. Without it, takt reads no value. See [Secrets](jobs.md#secrets). |
+| `takt secret list [--json]` | Shows each secret: its state (`ok`, `expiring`, `expired`, `missing`), its store, its expiry date and the jobs that use it. It never shows a value. Exits with 1 when a job uses a secret that is missing or expired. |
+| `takt secret rm <name>` | Removes a secret from this host. Needs `--allow-writes`. |
 
 `install` on each OS:
 
@@ -75,6 +78,7 @@ On a device named in `[settings] web`, `install` also installs and starts the we
 | `takt --host <h> <command>` | Runs the command on host `h` over ssh. `--host` must be the first argument. |
 | `takt --host <h> push` | Copies `takt.py` and `jobs.<h>.toml` to the host. Needs `--allow-writes`. |
 | `takt --host <h> install` | Pushes, then installs on the host. Needs `--allow-writes`. Without it, nothing is pushed, so the host plans from its current jobs file. If `jobs.<h>.toml` declares other jobs, a `NOTE` names the jobs that the push adds and drops. |
+| `takt --host <h> secret set <name>` | Stores a secret on the host. Send the value on stdin, for example `op read "op://Vault/item/field" \| takt --host <h> secret set <name> --allow-writes`. ssh sends stdin to the host. The value is not in the ssh command line. Do not type the value: without a terminal on the host, takt cannot hide it. |
 
 See [hosts.md](hosts.md).
 
@@ -141,6 +145,7 @@ Upgrade takt while no job runs. A wrapper that already runs keeps the version th
 |---|---|
 | `~/.config/takt/jobs.toml` | The jobs of this machine. `TAKT_CONFIG` changes the directory. |
 | `~/.config/takt/jobs.<host>.toml` | The jobs of another host. |
+| `~/.config/takt/secrets/` | One `<name>.json` with the store, the date and the expiry of each secret. On Linux also `<name>.cred` (systemd-creds), on Windows `<name>.dpapi`. On macOS the value is in the login keychain. The directory is readable by you only. |
 | `~/.local/state/takt/<id>.json` | The last run record of a job. `TAKT_STATE` changes the directory. |
 | `~/.local/state/takt/locks/` | One lock file for each lock name. |
 | `~/.local/state/takt/log/` | The output of the wrapper under launchd. |

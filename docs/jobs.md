@@ -22,7 +22,7 @@ stderr = "~/.local/state/takt/backup.err"
 | `status` | Where job statuses show: `master` (default), `all`, `client` or `none`. See [Status across devices](cli.md#status-across-devices). Set it on the controller. |
 | `master` | The device that shows all statuses in `master` mode. Default: the controller. |
 | `name` | The name of this device in the takt-net. Default: its short host name. |
-| `notify_token` | The path of a file that holds a bearer token for `notify`, for example a token for your own ntfy server. takt reads the file at each send and sends `Authorization: Bearer <token>`. Authenticated sends refuse redirects. Make the file readable only by you. |
+| `notify_token` | A bearer token for `notify`, for example a token for your own ntfy server: `secret:<name>` (see [Secrets](#secrets)), or the path of a file that holds the token. takt reads it at each send and sends `Authorization: Bearer <token>`. Authenticated sends refuse redirects. If you use a file, make it readable only by you. |
 | `update` | `true` (default), `false`, or a cron schedule. See [Updates](#updates). |
 | `update_ref` | The branch or tag that `takt update` installs. Default: newest stable release tag. |
 | `path` | The `PATH` that launchd and systemd give to the job. Write it out in full. A copy of your shell `PATH` can hold temporary directories. |
@@ -46,7 +46,9 @@ A job is a `[job.<id>]` table. The id can contain letters, digits, `-` and `_`, 
 | `run_at_load` | `false` | Also run the job when the scheduler loads it (at login). |
 | `on_event` | none | Windows only. An event query (the XML of a Task Scheduler event trigger) that also starts the job, for example a Remote Desktop session event. launchd and systemd refuse a job with `on_event`. |
 | `bundle` | none | macOS only. Added to `AssociatedBundleIdentifiers` of the agent of the jobs file. |
-| `ssh_key` | none | The path of a private key file that ssh uses for this job. See [SSH keys](#ssh-keys). |
+| `ssh_key` | none | The path of a private key file that ssh uses for this job, or `secret:<name>`. See [SSH keys](#ssh-keys). |
+| `secrets` | `[]` | Names of secrets that the job reads as files. See [Secrets](#secrets). |
+| `env` | `{}` | Environment variables from secrets: `{ GH_TOKEN = "secret:gh" }`. Use it only for a tool that cannot read a file. See [Secrets](#secrets). |
 | `replaces` | `[]` | Old schedules that `install` retires. See [replaces](#replaces). |
 | `notify` | none | Where takt sends notices: `ntfy://<topic>` (ntfy.sh), or an `http://` or `https://` URL that takes a POST. See [Notifications](#notifications). |
 | `notify_after` | `1` | The number of bad runs in a row before takt sends one alert. |
@@ -190,6 +192,48 @@ restrict,from="100.64.0.10" ssh-ed25519 AAAA... takt:backup
 
 If the server runs Tailscale SSH (`tailscale set --ssh`), connections over the tailnet bypass `authorized_keys`: Tailscale signs in the device, and the key and its limits are not used. Tailscale SSH takes only port 22. Let sshd also listen on a second port of the tailnet address, for example 2222, and point the job at that port with a `Host` alias. Your own logins keep Tailscale SSH, and the job key gets its limits.
 
+## Secrets
+
+A scheduled job cannot answer a 1Password approval or a passphrase prompt. Keep the credentials of unattended jobs as takt secrets. Each host keeps its secrets in the store of its OS:
+
+| OS | Store |
+|---|---|
+| macOS | The login keychain, item `takt:<name>`. A job reads it without a prompt while you are logged in. |
+| Linux | `systemd-creds encrypt --user` (systemd 256 or later), in `~/.config/takt/secrets/<name>.cred`. The file is encrypted with the key of the host and bound to your user and to the name. |
+| Windows | DPAPI for the current user, in `%USERPROFILE%\.config\takt\secrets\<name>.dpapi`. Task Scheduler runs takt jobs only while you are logged on, which DPAPI needs. |
+
+Store a secret once on each host that needs it. Send the value on stdin, so it is not in the command line:
+
+```sh
+op read "op://Vault/ADO read token/credential" | takt secret set ado-read --expires 2027-03-01 --allow-writes
+op read "op://Vault/ntfy takt/token" | takt --host myvps secret set ntfy --allow-writes
+```
+
+takt stores the bytes as it gets them, except a UTF-8 byte order mark at the start: Windows PowerShell 5 adds one when it pipes text to a program. 1Password is then the backup of the value, and takt never asks it while a job runs.
+
+Use a secret in a job:
+
+```toml
+[settings]
+notify_token = "secret:ntfy"
+
+[job.sync]
+secrets = ["ado-read"]
+env = { GH_TOKEN = "secret:gh" }
+ssh_key = "secret:sync-key"
+command = ["/usr/local/bin/sync"]
+```
+
+Before the steps start, takt decrypts each secret of the job into a new directory and sets `CREDENTIALS_DIRECTORY` to it, the same variable as systemd. The file `$CREDENTIALS_DIRECTORY/<name>` holds the value, and only you can read it. On Linux the directory is in `$XDG_RUNTIME_DIR`, which is in memory. takt removes the directory when the steps end. A job that `after` pulls in gets its own secrets, not the secrets of the job that pulled it in.
+
+- `env` sets the variable to the value without its trailing newline. A child process inherits it, so prefer a file.
+- `ssh_key = "secret:<name>"` sets `TAKT_SSH_KEY` to the file of the secret. The ssh config block in [SSH keys](#ssh-keys) works without a change. Store the private key file as it is, with its last newline.
+- `notify_token = "secret:<name>"` reads the secret at each send.
+
+Each secret of a job is a `needs` check: takt skips the job when the secret is missing, cannot be decrypted, or has expired. The secret is valid on its expiry date. From 14 days before that date, the check also writes a warning, and a job with `notify` sends one notice for each expiry date. To renew a secret, run `takt secret set` again with the new value and date. `takt secret list` shows the state of each secret and the jobs that use it. `push` does not copy secrets, because each store is bound to its host.
+
+A secret stops prompts and keeps the value out of git, the jobs file, command lines and logs. Other users on the host cannot read it. On macOS and Windows, a copy of the disk cannot read it without your password. On Linux, systemd uses a TPM2 if the host has one. Without a TPM2, the host key (`/var/lib/systemd/credential.secret`, readable by root only) is on the same disk, so a copy of the disk can decrypt the secrets. Each process that runs as you on an unlocked host can read the secrets, as takt does. Give each job its own secret, with the smallest access and an expiry date: a key with `restrict,command=` in `authorized_keys`, or a token with read access to one repository.
+
 ## Preflight checks
 
 `needs` and `wants` take the same check names. A check can also be a command as an argv list, which passes when it exits with 0:
@@ -204,6 +248,7 @@ needs = [["C:\\Program Files\\PowerShell\\7\\pwsh.exe", "-NoProfile", "-File", "
 | `fda` | This process can read `~/Library/Messages/chat.db`. This tests macOS Full Disk Access. If it fails, the message names the binary that needs the grant. |
 | `fda:<path>` | This process can read `<path>`. |
 | `owa:<profile>` | [owa-piggy](https://github.com/damsleth/owa-piggy) reports a valid token for the profile, and its reseed does not need a sign-in (`reseed.state` from `owa-piggy status --json`). An older owa-piggy without `--json` is checked on token expiry only. |
+| `secret:<name>` | Added for each secret of the job: the secret is stored on this host, can be decrypted, and has not expired. See [Secrets](#secrets). |
 
 `takt preflight` runs all checks now.
 
