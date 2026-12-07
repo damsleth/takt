@@ -1,6 +1,6 @@
 # takt
 
-Declare scheduled jobs once. takt runs every job through a wrapper that takes turns with other jobs, records why a job skipped, reports the sub-step that failed, and can tell you when a job fails or a watched value changes.
+Declare scheduled jobs once. takt runs every job through a wrapper that takes turns with other jobs, records why a job skipped, reports the sub-step that failed, and can tell you when a job fails or a watched value changes. Credentials for unattended jobs stay in the keychain, systemd-creds or DPAPI of each host, and a job gets them only while it runs, with no prompt. See [Secrets](docs/jobs.md#secrets).
 
 One file drives launchd on macOS, systemd on Linux and Task Scheduler on Windows. It does this on your machine and, over ssh, on your other hosts.
 
@@ -20,7 +20,7 @@ irm https://raw.githubusercontent.com/damsleth/takt/main/install.ps1 | iex
 
 takt is one Python file with no dependencies. It needs Python 3.11 or later. The installer puts `takt.py` in `~/.local/share/takt/` and the `takt` command in `~/.local/bin/`.
 
-Each device updates itself every hour from the `main` branch (the `takt-update` job). To update now, run `takt update`, or `takt update -A` for every host. See [Updates](docs/jobs.md#updates).
+Each device updates itself every hour to the newest release tag (the `takt-update` job). To update now, run `takt update`, or `takt update -A` for every host. See [Updates](docs/jobs.md#updates).
 
 ## Start
 

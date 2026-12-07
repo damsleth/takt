@@ -60,7 +60,7 @@ except ImportError:  # Windows: msvcrt byte-range lock, same "dies with the proc
     fcntl = None
     import msvcrt
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 HERE = Path(__file__).resolve().parent
 CONFIG = Path(os.environ.get("TAKT_CONFIG") or Path.home() / ".config/takt")
 PREFIX = "dev.takt"
@@ -6017,12 +6017,14 @@ def check_update(ok, tmp):
        "update: a new file that cannot load this jobs file is not installed")
     f = copy("release")
     urls = []
+    major, minor = map(int, __version__.split(".")[:2])
+    nxt = f"v{major}.{minor + 1}.0"  # always above the running version, so the check survives a release
     def releases(url):
         urls.append(url)
-        return (json.dumps([{"name": "v0.1.0"}, {"name": "v0.3.0"}, {"name": "v0.3.0-rc1"}]).encode()
+        return (json.dumps([{"name": "v0.1.0"}, {"name": nxt}, {"name": f"{nxt}-rc1"}]).encode()
                 if "api.github.com" in url else newer)
     ok(update(spec, fetch=releases, script=f, say=quiet) == 0 and f.read_bytes() == newer
-       and urls[-1] == UPDATE_URL.format(ref="v0.3.0"), "update: default picks newest stable release")
+       and urls[-1] == UPDATE_URL.format(ref=nxt), "update: default picks newest stable release")
     f = copy("no-downgrade")
     ok(update(spec, fetch=lambda u: b'[{"name":"v0.1.0"}]', script=f, say=quiet) == 0
        and f.read_bytes() == me, "update: default never downgrades")
