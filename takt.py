@@ -691,7 +691,7 @@ def run_step(step, env=None):
         except subprocess.TimeoutExpired:
             kill_tree(p.pid)
             try:
-                p.kill()  # by its handle: a host whose policy refuses taskkill ("Access denied", kswon) still ends the step
+                p.kill()  # by its handle: a host whose policy refuses taskkill ("Access denied") still ends the step
             except OSError:
                 pass
             try:
