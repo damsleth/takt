@@ -1883,8 +1883,9 @@ def plan_install(spec, ctx, agents_dir: Path, crontab_text: str, be="launchd", l
                 if old.exists():  # already retired by an earlier install: nothing to move, so plan nothing
                     acts.append(("move", old, Path(ctx["state"]) / "retired" / old.name))
             elif kind == "schtasks" and be == "schtasks":  # disabled, not deleted: /ENABLE brings it back
-                acts.append(("run", ["schtasks", "/End", "/TN", arg], None))
-                acts.append(("run", ["schtasks", "/Change", "/TN", arg, "/DISABLE"], None))
+                # try: an old task deleted by hand has nothing to retire, and must not stop the install
+                acts.append(("try", ["schtasks", "/End", "/TN", arg], None))
+                acts.append(("try", ["schtasks", "/Change", "/TN", arg, "/DISABLE"], None))
             elif kind == "cron":
                 for k, line in enumerate(new_cron):
                     if not line.lstrip().startswith("#") and arg in line:
@@ -5149,10 +5150,10 @@ def check_windows_jobs(ok, tmp):
 
     acts = plan_install({"n": mkjob("n", schedule="*/10 * * * *", replaces=["schtasks:\\Old-Task"])},
                         {**CTX, "state": str(d / "ist")}, d / "x", "", "schtasks")
-    runs = [a[:3] + a[3:4] for k, a, _ in acts if k == "run"]
-    ok(runs[:2] == [["schtasks", "/End", "/TN", "\\Old-Task"], ["schtasks", "/Change", "/TN", "\\Old-Task"]]
-       and acts[[k for k, *_ in acts].index("run") + 1][1][-1] == "/DISABLE" and runs[2][:2] == ["schtasks", "/Create"],
-       "install schtasks: replaces ends and disables the old task before creating the new one")
+    steps = [(k, a[:4]) for k, a, _ in acts if k in ("run", "try")]
+    ok(steps[:2] == [("try", ["schtasks", "/End", "/TN", "\\Old-Task"]), ("try", ["schtasks", "/Change", "/TN", "\\Old-Task"])]
+       and acts[[k for k, *_ in acts].index("try") + 1][1][-1] == "/DISABLE" and steps[2] == ("run", ["schtasks", "/Create", "/TN", "\\takt\\n"]),
+       "install schtasks: replaces ends and disables the old task (best effort: it may be gone) before creating the new one")
 
 
 def check_owned(ok, tmp):
