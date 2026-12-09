@@ -266,7 +266,7 @@ The `needs` and `wants` checks of the ingest run after the refresh, so the refre
 |---|---|
 | `launchd:<label>` | Runs `launchctl bootout`, then moves the plist to `~/.local/state/takt/retired/`. |
 | `cron:<text>` | Saves the crontab to `~/.local/state/takt/crontab.bak`, then comments out each live line that contains `<text>`. |
-| `schtasks:<task>` | Windows. Ends the task, then disables it (`schtasks /Change /DISABLE`). The task stays, so `/ENABLE` brings it back. If the task does not exist, `install` continues. |
+| `schtasks:<task>` | Windows. Ends the task, then disables it (`schtasks /Change /DISABLE`). The task stays, so `/ENABLE` brings it back. If the task does not exist, `install` skips it. If it exists and does not disable, `install` stops before it creates the new task. |
 
 `uninstall` does not restore these. The retired plist and the crontab backup stay in the state directory.
 

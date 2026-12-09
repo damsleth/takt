@@ -1864,9 +1864,10 @@ def default_dir(be, state: Path) -> Path:
 
 
 def plan_install(spec, ctx, agents_dir: Path, crontab_text: str, be="launchd", loaded=None):
-    """Ordered actions. Nothing here touches the machine. `loaded` is the set of launchd labels
-    the scheduler has loaded (from inventory): a loaded job must boot out, and a failure stops
-    the plan before its plist is moved or written. None (no inventory) tolerates the bootout."""
+    """Ordered actions. Nothing here touches the machine. `loaded` is what the scheduler has
+    loaded (from inventory): launchd labels, or for schtasks every task name. A loaded job must
+    boot out (or be disabled), and a failure stops the plan before its plist is moved or written.
+    None (no inventory) tolerates the bootout."""
     acts = [("mkdir", Path(ctx["state"]) / "log", None)]  # launchd will not create a log dir
     uid = _uid()
     # Retire the old schedulers first: run_at_load fires a reseed the moment a new plist is
@@ -1883,9 +1884,11 @@ def plan_install(spec, ctx, agents_dir: Path, crontab_text: str, be="launchd", l
                 if old.exists():  # already retired by an earlier install: nothing to move, so plan nothing
                     acts.append(("move", old, Path(ctx["state"]) / "retired" / old.name))
             elif kind == "schtasks" and be == "schtasks":  # disabled, not deleted: /ENABLE brings it back
-                # try: an old task deleted by hand has nothing to retire, and must not stop the install
-                acts.append(("try", ["schtasks", "/End", "/TN", arg], None))
-                acts.append(("try", ["schtasks", "/Change", "/TN", arg, "/DISABLE"], None))
+                names = None if loaded is None else {t.lstrip("\\").lower() for t in loaded}
+                if names is None or arg.lstrip("\\").lower() in names:  # a task deleted by hand needs nothing
+                    acts.append(("try", ["schtasks", "/End", "/TN", arg], None))  # not running is fine
+                    # a task that exists but will not disable must stop the install: both would run
+                    acts.append(("run" if names is not None else "try", ["schtasks", "/Change", "/TN", arg, "/DISABLE"], None))
             elif kind == "cron":
                 for k, line in enumerate(new_cron):
                     if not line.lstrip().startswith("#") and arg in line:
@@ -2202,6 +2205,18 @@ def no_takt_tasks(run=subprocess.run):
     return r.returncode == 0 and not any(row and row[0].lower().startswith("\\takt\\") for row in csv.reader(r.stdout.splitlines()))
 
 
+def schtasks_names(run=subprocess.run):
+    """Every task name the scheduler has (CSV, not localized), so install knows whether a task
+    that `replaces` names still exists. Strict: a failed query must not read as "it is gone"."""
+    try:
+        r = run(["schtasks", "/Query", "/FO", "CSV", "/NH"], capture_output=True, text=True, timeout=30, **NO_WINDOW)
+    except (OSError, subprocess.SubprocessError) as e:
+        raise RuntimeError(f"cannot list scheduled tasks: {e}") from e
+    if r.returncode != 0:
+        raise RuntimeError(f"cannot list scheduled tasks: exit {r.returncode}")
+    return {row[0] for row in csv.reader(r.stdout.splitlines()) if row}
+
+
 def native_text(be, ids, strict=False, run=subprocess.run):
     """The scheduler's own list of jobs. `status` tolerates a failed query. A plan that changes
     the scheduler passes strict=True: there, "the query failed" must never read as "nothing is
@@ -2232,7 +2247,8 @@ def inventory(spec, be, agents_dir: Path, run=subprocess.run, extra=()):
     known = installed_ids(be, agents_dir, listing)
     ids = sorted(set(spec) | set(known) | set(extra))
     text = listing if listing is not None else native_text(be, ids, True, run)
-    loaded = {line.split("\t")[-1] for line in text.splitlines()} if be == "launchd" else set()
+    loaded = ({line.split("\t")[-1] for line in text.splitlines()} if be == "launchd"
+              else schtasks_names(run) if be == "schtasks" else set())
     return known, parse_native(be, text, ids, agents_dir), loaded
 
 
@@ -5148,12 +5164,26 @@ def check_windows_jobs(ok, tmp):
     ok(sorted(m.name for m in made) == sorted([f"{tick_label(CTX['spec'])}.plist", "takt-e.xml", "takt-p.xml"]),
        "render: a Windows-only job is skipped for launchd, rendered for schtasks")
 
-    acts = plan_install({"n": mkjob("n", schedule="*/10 * * * *", replaces=["schtasks:\\Old-Task"])},
-                        {**CTX, "state": str(d / "ist")}, d / "x", "", "schtasks")
-    steps = [(k, a[:4]) for k, a, _ in acts if k in ("run", "try")]
-    ok(steps[:2] == [("try", ["schtasks", "/End", "/TN", "\\Old-Task"]), ("try", ["schtasks", "/Change", "/TN", "\\Old-Task"])]
-       and acts[[k for k, *_ in acts].index("try") + 1][1][-1] == "/DISABLE" and steps[2] == ("run", ["schtasks", "/Create", "/TN", "\\takt\\n"]),
-       "install schtasks: replaces ends and disables the old task (best effort: it may be gone) before creating the new one")
+    job = {"n": mkjob("n", schedule="*/10 * * * *", replaces=["schtasks:\\Old-Task"])}
+    ictx = {**CTX, "state": str(d / "ist")}
+    steps = lambda loaded: [(k, a[:4] + a[-1:]) for k, a, _ in plan_install(job, ictx, d / "x", "", "schtasks", loaded)
+                            if k in ("run", "try")]
+    end = ("try", ["schtasks", "/End", "/TN", "\\Old-Task", "\\Old-Task"])
+    create = ("run", ["schtasks", "/Create", "/TN", "\\takt\\n"])
+    have = steps({"\\old-task", "\\takt\\x"})
+    ok(have[:2] == [end, ("run", ["schtasks", "/Change", "/TN", "\\Old-Task", "/DISABLE"])]
+       and have[2][0] == "run" and have[2][1][:4] == create[1],
+       "install schtasks: a replaced task that exists is ended, then must disable (a failure stops the install)")
+    ok(steps({"\\takt\\x"})[0][1][:4] == create[1], "install schtasks: a replaced task that is gone is skipped")
+    ok(steps(None)[1] == ("try", ["schtasks", "/Change", "/TN", "\\Old-Task", "/DISABLE"]),
+       "install schtasks: without an inventory the disable is best effort")
+    listed = lambda *a, **k: subprocess.CompletedProcess(a[0], 0, '"\\Old-Task","N/A","Ready"\n"\\takt\\n","N/A","Ready"\n', "")
+    ok(schtasks_names(listed) == {"\\Old-Task", "\\takt\\n"}, "inventory schtasks: lists every task name")
+    try:
+        schtasks_names(lambda *a, **k: subprocess.CompletedProcess(a[0], 1, "", "Access denied"))
+        ok(False, "inventory schtasks: a failed task list stops the install")
+    except RuntimeError:
+        ok(True, "")
 
 
 def check_owned(ok, tmp):
